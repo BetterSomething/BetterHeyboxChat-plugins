@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this, function () {
   'use strict';
 
-  var VERSION = '2.0.1';
+  var VERSION = '2.0.2';
   var DEVICE_CACHE_TTL_MS = 60 * 1000;
   var WRITE_COALESCE_MS = 150;
   var LIGHT_RECLAIM_COOLDOWN_MS = 60 * 1000;
@@ -1023,11 +1023,54 @@
         };
       }
 
+      var hasNativeDeviceSync = Boolean(rtcManager && typeof rtcManager._runDeviceChangeSync === 'function');
+
+      function buildNativeDeviceChangeDelegator(origDevChange) {
+        return function (e) {
+          if (e === false) {
+            invalidateDeviceCache();
+            forceNextSdkEnum = true;
+            if (typeof origDevChange === 'function') {
+              return origDevChange.apply(this, arguments);
+            }
+            if (rtcManager) rtcManager._firstInitAllDevice = false;
+            return rtcManager && typeof rtcManager.getAllDevices === 'function'
+              ? rtcManager.getAllDevices(null, false)
+              : undefined;
+          }
+          // 1.64.0+ 自带 350ms 防抖、偏好设备记忆与 isAutoSync，保留原生防抖并在 _runDeviceChangeSync 真正执行时再清缓存
+          if (typeof origDevChange === 'function') {
+            return origDevChange.apply(this, arguments);
+          }
+          return rtcManager && typeof rtcManager._runDeviceChangeSync === 'function'
+            ? rtcManager._runDeviceChangeSync()
+            : undefined;
+        };
+      }
+
+      if (hasNativeDeviceSync) {
+        saveAndPatchMethod(
+          rtcManager,
+          '_runDeviceChangeSync',
+          function (origRunSync) {
+            return function () {
+              invalidateDeviceCache();
+              forceNextSdkEnum = true;
+              lastAppliedVoiceId = null;
+              lastAppliedMicId = null;
+              return origRunSync.apply(this, arguments);
+            };
+          },
+          restoreFns,
+        );
+      }
+
+      var deviceChangeWrapper = hasNativeDeviceSync ? buildNativeDeviceChangeDelegator : buildDeviceChangeGuard;
       if (rtcManager && typeof rtcManager.devideChangeCallback === 'function') {
-        saveAndPatchMethod(rtcManager, 'devideChangeCallback', buildDeviceChangeGuard, restoreFns);
+        saveAndPatchMethod(rtcManager, 'devideChangeCallback', deviceChangeWrapper, restoreFns);
       }
       if (eventBus) {
-        patchEventBusListeners(eventBus, 'rtc-cb:devideChangeCallback', buildDeviceChangeGuard, restoreFns);
+        patchEventBusListeners(eventBus, 'rtc-cb:devideChangeCallback', deviceChangeWrapper, restoreFns);
       }
 
       if (streamLimit && typeof streamLimit.prepareJoin === 'function') {

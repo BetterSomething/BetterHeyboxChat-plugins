@@ -186,7 +186,7 @@ async function testNormalizeSettingsAndMetadata() {
   const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
   const regEntry = registry.plugins.find((p) => p.id === 'perf-tune');
   assert.ok(regEntry, 'registry.json 应包含 perf-tune');
-  assert.equal(manifest.version, '2.0.1');
+  assert.equal(manifest.version, '2.0.2');
   assert.equal(regEntry.version, manifest.version);
   assert.equal(regEntry.desc, manifest.desc);
 
@@ -596,10 +596,184 @@ async function testCacheWriteCoalesceAndRenderOpt() {
   renderOpt.uninstall();
 }
 
+async function testDeviceChange164NativeSyncAndLegacyFallback() {
+  // 1) 1.64.0+：保留原生 350ms 防抖与 _runDeviceChangeSync（含 _preferredVoice 自动回切），并能在防抖触发时清缓存重扫
+  const timers = makeFakeTimers();
+  const doc = createFakeDom('complete');
+  const win = createFakeWin(doc);
+  let sdkEnumCalls = 0;
+  let currentVoiceList = [{ deviceId: 'spk', label: 'Speaker' }];
+  let currentMicList = [{ deviceId: 'mic1', label: 'Mic1' }];
+  const voiceSwitchCalls = [];
+  const micSwitchCalls = [];
+
+  const rtcSdk = {
+    RtcType: 'volc_electron',
+    isRtcConnected: false,
+    isTestTrackInited: false,
+    getAllDevices() {
+      sdkEnumCalls += 1;
+      return Promise.resolve([currentMicList.map((d) => ({ ...d })), currentVoiceList.map((d) => ({ ...d }))]);
+    },
+    setRemoteVoiceDevice() { return Promise.resolve(); },
+    setMicDevice() { return Promise.resolve(); },
+  };
+
+  let mgrGetCalls = 0;
+  let runSyncCalls = 0;
+  const eventBus = { _events: {} };
+
+  const rtcManager = {
+    _preferredMic: { id: 'mic1', name: 'Mic1' },
+    _preferredVoice: { id: 'headset', name: 'Headset' },
+    _deviceChangeTimer: null,
+    _firstInitAllDevice: true,
+    setting_data: {
+      micDevices: [],
+      voiceDevices: [],
+      curMicId: 'mic1',
+      curVoiceId: 'spk',
+    },
+    async getAllDevices(cb) {
+      mgrGetCalls += 1;
+      const [mics, voices] = await rtcSdk.getAllDevices();
+      const prevMicId = this.setting_data.curMicId;
+      const prevVoiceId = this.setting_data.curVoiceId;
+      const nextVoice = voices.find((d) => d.deviceId === this._preferredVoice.id) || voices[0];
+      const nextMic = mics.find((d) => d.deviceId === this._preferredMic.id) || mics[0];
+      this.setting_data.micDevices = mics;
+      this.setting_data.voiceDevices = voices;
+      this.setting_data.curMicId = nextMic ? nextMic.deviceId : '';
+      this.setting_data.curVoiceId = nextVoice ? nextVoice.deviceId : '';
+      if (cb) {
+        await cb({
+          prevMicId,
+          prevVoiceId,
+          nextMicId: this.setting_data.curMicId,
+          nextVoiceId: this.setting_data.curVoiceId,
+          micDevices: mics,
+          voiceDevices: voices,
+        });
+      }
+      return [mics, voices];
+    },
+    changeVoiceDevice(id, opts) {
+      voiceSwitchCalls.push({ id, opts });
+      return Promise.resolve(true);
+    },
+    changeMicDevice(id, opts) {
+      micSwitchCalls.push({ id, opts });
+      return Promise.resolve(true);
+    },
+    devideChangeCallback(e) {
+      if (e === false) {
+        this._firstInitAllDevice = false;
+        this.getAllDevices(null, false);
+        return;
+      }
+      if (this._deviceChangeTimer) timers.clearTimeoutFn(this._deviceChangeTimer);
+      this._deviceChangeTimer = timers.setTimeoutFn(() => {
+        this._deviceChangeTimer = null;
+        this._runDeviceChangeSync();
+      }, 350);
+    },
+    _runDeviceChangeSync() {
+      runSyncCalls += 1;
+      return this.getAllDevices(async ({ prevMicId, prevVoiceId, nextMicId, nextVoiceId, micDevices, voiceDevices }) => {
+        const connected = Boolean(rtcSdk.isRtcConnected || rtcSdk.isTestTrackInited);
+        if (voiceDevices.length > 0 && nextVoiceId && (connected || nextVoiceId !== prevVoiceId)) {
+          await this.changeVoiceDevice(nextVoiceId, { isAutoSync: true });
+        }
+        if (micDevices.length > 0 && nextMicId && (connected || nextMicId !== prevMicId)) {
+          await this.changeMicDevice(nextMicId, { isAutoSync: true });
+        }
+      }, true);
+    },
+  };
+  eventBus._events['rtc-cb:devideChangeCallback'] = rtcManager.devideChangeCallback.bind(rtcManager);
+  const origDevChange = rtcManager.devideChangeCallback;
+  const origRunSync = rtcManager._runDeviceChangeSync;
+
+  const voice = Engine.createVoiceOptimizer({
+    win,
+    rtcSdk,
+    rtcManager,
+    eventBus,
+    streamLimit: { rtcSdk, prepareJoin: () => Promise.resolve(), beforePublishScreen: () => {} },
+    nowFn: timers.nowFn,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+  assert.equal(voice.install(), true);
+
+  // 先预热缓存一次
+  await rtcManager.getAllDevices(null, false);
+  assert.equal(mgrGetCalls, 1);
+  assert.equal(sdkEnumCalls, 1);
+
+  // 突发 3 次热插拔（模拟插入偏好耳机）：防抖期内不应立刻清缓存或重复扫设备
+  currentVoiceList = [
+    { deviceId: 'spk', label: 'Speaker' },
+    { deviceId: 'headset', label: 'Headset' },
+  ];
+  rtcManager.devideChangeCallback();
+  eventBus._events['rtc-cb:devideChangeCallback']();
+  rtcManager.devideChangeCallback();
+  assert.equal(runSyncCalls, 0, '防抖期满前不应触发 _runDeviceChangeSync');
+  assert.equal(sdkEnumCalls, 1, '突发热插拔在防抖期内不应反复枚举 SDK');
+
+  // 350ms 后只执行 1 次真实枚举，并按 1.64.0 偏好记忆带 { isAutoSync: true } 切回 headset
+  await timers.flushDelay(400);
+  assert.equal(runSyncCalls, 1, '350ms 后应合并执行 1 次 _runDeviceChangeSync');
+  assert.equal(sdkEnumCalls, 2, '防抖后应穿透缓存重新枚举一次最新设备');
+  assert.deepEqual(voiceSwitchCalls, [{ id: 'headset', opts: { isAutoSync: true } }]);
+  assert.deepEqual(micSwitchCalls, [], '未变化的麦克风在空闲期不应被多余重设');
+
+  // 验证 e === false 仍会立即清缓存重拉
+  rtcManager.devideChangeCallback(false);
+  await Promise.resolve();
+  assert.equal(sdkEnumCalls, 3, 'e === false 时应立即绕过缓存刷新设备');
+
+  voice.uninstall();
+  assert.equal(rtcManager.devideChangeCallback, origDevChange, 'uninstall 应还原 devideChangeCallback');
+  assert.equal(rtcManager._runDeviceChangeSync, origRunSync, 'uninstall 应还原 _runDeviceChangeSync');
+
+  // 2) < 1.64.0 旧版兼容路径：无 _runDeviceChangeSync 时继续拦截无意义重置
+  let legacySwitchVoice = 0;
+  let legacySwitchMic = 0;
+  const legacyMgr = {
+    setting_data: {
+      micDevices: [{ deviceId: 'm1', label: 'Mic1' }],
+      voiceDevices: [{ deviceId: 'v1', label: 'Spk1' }],
+      curMicId: 'm1',
+      curVoiceId: 'v1',
+    },
+    getAllDevices() {
+      return Promise.resolve([this.setting_data.micDevices, this.setting_data.voiceDevices]);
+    },
+    changeVoiceDevice() { legacySwitchVoice += 1; return Promise.resolve(); },
+    changeMicDevice() { legacySwitchMic += 1; return Promise.resolve(); },
+    devideChangeCallback() {},
+  };
+  const legacyVoice = Engine.createVoiceOptimizer({
+    win,
+    rtcSdk: { RtcType: 'volc_electron', getAllDevices: () => Promise.resolve([legacyMgr.setting_data.micDevices, legacyMgr.setting_data.voiceDevices]) },
+    rtcManager: legacyMgr,
+    streamLimit: { rtcSdk: {}, prepareJoin: () => Promise.resolve(), beforePublishScreen: () => {} },
+  });
+  assert.equal(legacyVoice.install(), true);
+  await legacyMgr.devideChangeCallback();
+  assert.equal(legacySwitchVoice, 0, '旧版当前设备仍在列表中时应跳过重设');
+  assert.equal(legacySwitchMic, 0, '旧版当前麦克风仍在列表中时应跳过重设');
+  assert.equal(legacyVoice.getStats().spuriousDeviceResetSkipped, 2);
+  legacyVoice.uninstall();
+}
+
 const tests = [
   ['normalize-and-copy', testNormalizeSettingsAndMetadata],
   ['webpack-163-and-module-sources', testWebpackChunk163AndSharedSources],
   ['voice-cache-and-two-stage-prewarm', testVoiceDeviceCacheAndTwoStagePrewarm],
+  ['device-change-164-native-and-legacy', testDeviceChange164NativeSyncAndLegacyFallback],
   ['scheduler-visible-false', testSchedulerSupportsVisibleFalse],
   ['index-async-storage-and-badge', testIndexAsyncStorageHydrationAndBadge],
   ['cache-write-and-render-opt', testCacheWriteCoalesceAndRenderOpt],

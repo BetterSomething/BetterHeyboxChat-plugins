@@ -76,7 +76,7 @@
     {
       "id": "perf-tune",
       "name": "性能优化",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "author": "AwCat",
       "desc": "加快进语音房速度、降低软件卡顿，并在后台自动省内存",
       "minClientVersion": "1.56.0"

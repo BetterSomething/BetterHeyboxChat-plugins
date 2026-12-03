@@ -1,5 +1,5 @@
 /**
- * BetterHeyboxChat 插件：性能优化 (perf-tune v2.0.1)
+ * BetterHeyboxChat 插件：性能优化 (perf-tune v2.0.2)
  * 专注真实体验优化：进房加速、缓存清理、减少设置频繁写盘、后台省电与省内存。
  */
 (function () {
