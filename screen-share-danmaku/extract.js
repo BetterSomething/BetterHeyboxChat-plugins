@@ -26,6 +26,7 @@
     var api = asText(apiType);
     if (api === 'trtc') return 'TRTC';
     if (api === 'volc') return '火山RTC';
+    if (api === 'heybox' || api === 'heybox_electron') return '黑盒RTC';
     return '中转';
   }
 

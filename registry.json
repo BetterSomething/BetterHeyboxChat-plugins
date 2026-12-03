@@ -20,15 +20,15 @@
     {
       "id": "misc-fix",
       "name": "杂项修复",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": "AwCat",
-      "desc": "语音包收藏后刷新列表；设备菜单可滚动；补全客户端评论接口缺失的签名",
+      "desc": "语音包收藏刷新；设备菜单滚动；发评签名补全；官方热更新缺陷修复与状态自愈",
       "minClientVersion": "1.56.0"
     },
     {
       "id": "screen-share-danmaku",
       "name": "屏幕共享增强",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "AwCat",
       "desc": "共享画面显示弹幕和连接模式，并可切换 P2P/中转",
       "minClientVersion": "1.56.0"
@@ -36,7 +36,7 @@
     {
       "id": "block-update",
       "name": "屏蔽客户端更新",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": "AwCat",
       "desc": "阻断官方检查更新接口，完整更新和热更新都不会弹出",
       "minClientVersion": "1.56.0"
@@ -75,10 +75,10 @@
     },
     {
       "id": "perf-tune",
-      "name": "内存优化",
-      "version": "1.1.0",
+      "name": "性能优化",
+      "version": "2.0.1",
       "author": "AwCat",
-      "desc": "功能不变，闲置时归还工作集、收紧缓存。默认稳妥，高级档可更激进",
+      "desc": "加快进语音房速度、降低软件卡顿，并在后台自动省内存",
       "minClientVersion": "1.56.0"
     },
     {

@@ -78,8 +78,9 @@
   function shouldBlockUrl(url) {
     var text = String(url || '');
     if (!pluginActive()) return false;
-    if (text.indexOf(CHECK_PATH) === -1 && text.indexOf(CONTENT_PATH) === -1) return false;
-    return !!(settings.blockClient || settings.blockHotfix);
+    if (text.indexOf(CHECK_PATH) !== -1) return !!settings.blockClient;
+    if (text.indexOf(CONTENT_PATH) !== -1) return !!settings.blockHotfix;
+    return false;
   }
 
   function blockedError() {
@@ -89,7 +90,101 @@
     return err;
   }
 
+  function wrapElectronUpdateApi(api) {
+    if (!api || typeof api !== 'object') return;
+    if (typeof api.sendRequest === 'function' && !api.sendRequest.__bhchat_block) {
+      origSendRequest = api.sendRequest.bind(api);
+      api.sendRequest = function (options) {
+        var url = options && (options.url || options.uri || options.path);
+        if (shouldBlockUrl(url)) return Promise.reject(blockedError());
+        return origSendRequest(options);
+      };
+      api.sendRequest.__bhchat_block = true;
+    }
+    if (typeof api.getExeUpdateStatus === 'function' && !api.getExeUpdateStatus.__bhchat_block) {
+      var origExeStatus = api.getExeUpdateStatus.bind(api);
+      api.getExeUpdateStatus = function () {
+        if (pluginActive() && settings.blockClient) {
+          lastStatus = '已阻断完整更新状态检查';
+          return Promise.resolve({
+            status: 'idle',
+            ok: false,
+            blocked: true,
+            message: 'BetterHeyboxChat 已屏蔽客户端更新',
+          });
+        }
+        return origExeStatus.apply(api, arguments);
+      };
+      api.getExeUpdateStatus.__bhchat_block = true;
+    }
+    if (typeof api.downloadExeUpdate === 'function' && !api.downloadExeUpdate.__bhchat_block) {
+      var origExeDownload = api.downloadExeUpdate.bind(api);
+      api.downloadExeUpdate = function () {
+        if (pluginActive() && settings.blockClient) {
+          lastStatus = '已阻断完整客户端下载';
+          return Promise.resolve({
+            status: 'blocked',
+            ok: false,
+            blocked: true,
+            message: 'BetterHeyboxChat 已屏蔽客户端更新',
+          });
+        }
+        return origExeDownload.apply(api, arguments);
+      };
+      api.downloadExeUpdate.__bhchat_block = true;
+    }
+    if (typeof api.installExeUpdateNow === 'function' && !api.installExeUpdateNow.__bhchat_block) {
+      var origExeInstall = api.installExeUpdateNow.bind(api);
+      api.installExeUpdateNow = function () {
+        if (pluginActive() && settings.blockClient) {
+          lastStatus = '已阻断完整客户端安装';
+          return Promise.resolve({
+            status: 'blocked',
+            ok: false,
+            blocked: true,
+            message: 'BetterHeyboxChat 已屏蔽客户端更新',
+          });
+        }
+        return origExeInstall.apply(api, arguments);
+      };
+      api.installExeUpdateNow.__bhchat_block = true;
+    }
+    if (typeof api.updateAsarResource === 'function' && !api.updateAsarResource.__bhchat_block) {
+      var origUpdateAsar = api.updateAsarResource.bind(api);
+      api.updateAsarResource = function (version, downloadUrl, manifest, callback) {
+        if (pluginActive() && settings.blockHotfix) {
+          lastStatus = '已阻断官方热更新下载';
+          if (typeof callback === 'function') {
+            setTimeout(function () {
+              try {
+                callback('blocked', {
+                  blocked: true,
+                  message: 'BetterHeyboxChat 已屏蔽热更新',
+                });
+              } catch (err) {}
+            }, 0);
+          }
+          return;
+        }
+        return origUpdateAsar.apply(api, arguments);
+      };
+      api.updateAsarResource.__bhchat_block = true;
+    }
+    if (typeof api.setAsarVersion === 'function' && !api.setAsarVersion.__bhchat_block) {
+      var origSetAsar = api.setAsarVersion.bind(api);
+      api.setAsarVersion = function () {
+        if (pluginActive() && settings.blockHotfix) {
+          lastStatus = '已阻断官方热更新切换版本';
+          return;
+        }
+        return origSetAsar.apply(api, arguments);
+      };
+      api.setAsarVersion.__bhchat_block = true;
+    }
+  }
+
   function wrapNetwork() {
+    wrapElectronUpdateApi(window.electronAPI);
     if (hookedNet) return true;
     if (typeof window.fetch === 'function' && !window.fetch.__bhchat_block) {
       origFetch = window.fetch.bind(window);
@@ -114,26 +209,19 @@
           var xhr = this;
           setTimeout(function () {
             try {
+              var err = blockedError();
               if (typeof xhr.dispatchEvent === 'function') {
-                xhr.dispatchEvent(new Event('error'));
+                xhr.dispatchEvent(typeof Event === 'function' ? new Event('error') : { type: 'error' });
+                xhr.dispatchEvent(typeof Event === 'function' ? new Event('loadend') : { type: 'loadend' });
               }
-              if (typeof xhr.onerror === 'function') xhr.onerror(blockedError());
-            } catch (err) {}
+              if (typeof xhr.onerror === 'function') xhr.onerror(err);
+              if (typeof xhr.onloadend === 'function') xhr.onloadend(err);
+            } catch (err2) {}
           }, 0);
           return;
         }
         return origXhrSend.apply(this, arguments);
       };
-    }
-    var api = window.electronAPI;
-    if (api && typeof api.sendRequest === 'function' && !api.sendRequest.__bhchat_block) {
-      origSendRequest = api.sendRequest.bind(api);
-      api.sendRequest = function (options) {
-        var url = options && (options.url || options.uri || options.path);
-        if (shouldBlockUrl(url)) return Promise.reject(blockedError());
-        return origSendRequest(options);
-      };
-      api.sendRequest.__bhchat_block = true;
     }
     hookedNet = true;
     return true;
@@ -300,7 +388,6 @@
   }
 
   wrapNetwork();
-  writeFlags();
 
   if (window.BHChat && window.BHChat.onReady) {
     window.BHChat.onReady(activate);

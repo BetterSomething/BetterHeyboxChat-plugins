@@ -8,7 +8,7 @@
  * - 画中画：钩 requestPictureInPicture；Electron 用 canvas.captureStream 合成弹幕，其它环境可走 Document PiP
  * - 自己在共享：Vuex my_screen_sharing；预览 .cpt-screenshare-me-preview（可能被暂停）
  * - 弹幕只叠在 occupy / 自己的 preview 上，绝不挂到房间聊天主区
- * - 右上角官方 quality-block 旁显示 P2P / TRTC / 火山RTC
+ * - 右上角官方 quality-block 旁显示 P2P / TRTC / 火山RTC / 黑盒RTC
  * - 左下角 P2P/中转按钮走官方 $rtc，不自建 WebRTC
  */
 (function () {
@@ -214,6 +214,7 @@
         var api = String(apiType || '').toLowerCase();
         if (api === 'trtc') return 'TRTC';
         if (api === 'volc') return '火山RTC';
+        if (api === 'heybox' || api === 'heybox_electron') return '黑盒RTC';
         return '中转';
       },
       isP2P: function (transport) {

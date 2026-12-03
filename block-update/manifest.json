@@ -1,7 +1,7 @@
 {
   "id": "block-update",
   "name": "屏蔽客户端更新",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "AwCat",
   "repository": "https://github.com/BetterSomething/BetterHeyboxChat-plugins",
   "desc": "阻断官方检查更新接口，完整更新和热更新都不会弹出",

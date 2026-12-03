@@ -3,6 +3,7 @@
  * 1. 语音包收藏显示修复（原 laughter-fav-fix）
  * 2. 输入/输出设备过多时，左下角设备菜单限制高度并可滚动
  * 3. 官方发评补上服务端新要求的 query `_rnd`（web 同款 HMAC，不改 body）
+ * 4. 官方热更新缺陷修复：状态自检修复 + 备份修补/还原外层 app.asar
  *
  * 官方语音包平台收藏会 $emit('Refresh_User_Laughter')，由主界面 handleRefreshUserLaughter
  * 重新拉取 voice_packs。频道 IM 右键收藏只 commit SET_FAVORITE_VOICE_PACK_IDS，
@@ -21,12 +22,16 @@
     laughterFav: true,
     audioDeviceList: true,
     commentRnd: true,
+    hotfixGuard: true,
   };
+
+  var REFRESH_FALLBACK_MS = 3000;
 
   var settings = {
     laughterFav: DEFAULTS.laughterFav,
     audioDeviceList: DEFAULTS.audioDeviceList,
     commentRnd: DEFAULTS.commentRnd,
+    hotfixGuard: DEFAULTS.hotfixGuard,
   };
 
   var COMMENT_CREATE_RE = /\/bbs\/app\/comment\/create(?:\?|#|$)/i;
@@ -34,11 +39,21 @@
   var lastCommentStatus = '等待发评…';
   var nodeCrypto = null;
 
+  var hotfixHelper = null;
+  var hotfixHelperPath = '';
+  var hotfixDiag = null;
+  var hotfixStatusText = '尚未检测官方热更新状态';
+  var hotfixAsarText = '尚未检测';
+  var hotfixBusy = false;
+
   var storeNs = null;
   var hooked = false;
   var refreshTimer = null;
-  var refreshing = false;
-  var ignoreFavoriteUntil = 0;
+  var refreshInFlight = false;
+  var pendingRefresh = null;
+  var refreshSeq = 0;
+  var hydrating = false;
+  var hydrationClearScheduled = false;
   var lastStatus = '等待挂接客户端…';
   var lastRefreshAt = 0;
   var hookRetry = null;
@@ -68,6 +83,7 @@
       laughterFav: laughter !== false,
       audioDeviceList: saved.audioDeviceList !== false,
       commentRnd: saved.commentRnd !== false,
+      hotfixGuard: saved.hotfixGuard !== false,
     };
     return settings;
   }
@@ -79,6 +95,7 @@
         laughterFav: DEFAULTS.laughterFav,
         audioDeviceList: DEFAULTS.audioDeviceList,
         commentRnd: DEFAULTS.commentRnd,
+        hotfixGuard: DEFAULTS.hotfixGuard,
       };
       return Promise.resolve(settings);
     }
@@ -109,6 +126,7 @@
       laughterFav: !!settings.laughterFav,
       audioDeviceList: !!settings.audioDeviceList,
       commentRnd: !!settings.commentRnd,
+      hotfixGuard: !!settings.hotfixGuard,
     });
   }
 
@@ -130,10 +148,22 @@
     return null;
   }
 
-  function getClientBus() {
-    var req = window.__bhchat_require__;
+  function resolveClientModuleId(kind) {
     var map = window.__bhchat_module_map__ || {};
-    var id = map.EVENT_BUS;
+    var id = map[kind];
+    if (!id && typeof window.__bhchat_resolve_id__ === 'function') {
+      try {
+        id = window.__bhchat_resolve_id__(kind);
+      } catch (err) {
+        id = '';
+      }
+    }
+    return id ? String(id) : '';
+  }
+
+  function getClientBus() {
+    var id = resolveClientModuleId('EVENT_BUS');
+    var req = window.__bhchat_require__;
     if (!req || !id) return null;
     try {
       if (!req.m || typeof req.m[id] !== 'function') return null;
@@ -186,6 +216,33 @@
     );
   }
 
+  function isHydrationMutation(name) {
+    name = String(name || '');
+    return (
+      name === 'SET_VOICE_PACKS_MAP' ||
+      name === 'SET_LAUGHTER_FLATTEN_LIST' ||
+      name === 'SET_VOICE_ROOM_LIST'
+    );
+  }
+
+  function markHydration(name) {
+    if (!isHydrationMutation(name)) return;
+    hydrating = true;
+    if (hydrationClearScheduled) return;
+    hydrationClearScheduled = true;
+    Promise.resolve().then(function () {
+      hydrating = false;
+      hydrationClearScheduled = false;
+    });
+  }
+
+  function shouldScheduleMutation(name) {
+    if (!settings.laughterFav) return false;
+    if (isHydrationMutation(name)) return false;
+    if (isFavoriteIdsMutation(name) && hydrating) return false;
+    return isCollectOrUncollectName(name);
+  }
+
   function isCollectUrl(url) {
     url = String(url || '');
     if (!url) return false;
@@ -213,41 +270,80 @@
     } catch (err) {}
   }
 
-  function emitOfficialRefresh() {
+  function emitOfficialRefresh(done) {
     var bus = hookedBus || getClientBus();
     if (!bus || typeof bus.$emit !== 'function') return false;
-    ignoreFavoriteUntil = Date.now() + 2500;
     try {
-      bus.$emit(OFFICIAL_REFRESH_EVENT);
+      bus.$emit(OFFICIAL_REFRESH_EVENT, done);
       return true;
     } catch (err) {
       return false;
     }
   }
 
+  function startRefresh(reason, force) {
+    refreshInFlight = true;
+    lastRefreshAt = Date.now();
+    var seq = ++refreshSeq;
+    var released = false;
+    var fallback = null;
+
+    function release() {
+      if (released) return;
+      if (seq !== refreshSeq) return;
+      released = true;
+      if (fallback !== null) {
+        clearTimeout(fallback);
+        fallback = null;
+      }
+      var pending = pendingRefresh;
+      pendingRefresh = null;
+      if (pending) {
+        refreshInFlight = true;
+        setTimeout(function () {
+          var next = pendingRefresh || pending;
+          pendingRefresh = null;
+          startRefresh(next.reason, next.force);
+        }, 0);
+        return;
+      }
+      refreshInFlight = false;
+    }
+
+    var ok = emitOfficialRefresh(release);
+    lastStatus = ok
+      ? '已触发官方刷新（' + (reason || 'manual') + '）'
+      : '未找到 EventBus，无法刷新收藏列表';
+    if (!ok) {
+      release();
+      if (force) notifyToast(false, lastStatus);
+      return;
+    }
+    if (!released) {
+      fallback = setTimeout(function () {
+        fallback = null;
+        release();
+      }, REFRESH_FALLBACK_MS);
+    }
+    if (force) notifyToast(true, '已请求刷新收藏列表');
+  }
+
   function refreshLists(reason, opts) {
     opts = opts || {};
     var force = !!opts.force;
     if (!force && !settings.laughterFav) return;
-    if (refreshing) return;
-    refreshing = true;
-    lastRefreshAt = Date.now();
-    var ok = emitOfficialRefresh();
-    lastStatus = ok
-      ? '已触发官方刷新（' + (reason || 'manual') + '）'
-      : '未找到 EventBus，无法刷新收藏列表';
-    if (force) notifyToast(ok, ok ? '已请求刷新收藏列表' : lastStatus);
-    setTimeout(function () {
-      refreshing = false;
-    }, 1600);
+    if (refreshInFlight) {
+      pendingRefresh = { reason: reason, force: force };
+      lastStatus = '刷新中，已排队下一次刷新';
+      return;
+    }
+    startRefresh(reason, force);
   }
 
   function scheduleRefresh(reason) {
     if (!settings.laughterFav) return;
-    if (isFavoriteIdsMutation(String(reason || '').split(':').pop()) && Date.now() < ignoreFavoriteUntil) {
-      return;
-    }
-    if (Date.now() < ignoreFavoriteUntil && /vuex|commit|sub/i.test(String(reason || ''))) {
+    var shortName = String(reason || '').split(':').pop();
+    if (isFavoriteIdsMutation(shortName) && hydrating) {
       return;
     }
     if (refreshTimer) clearTimeout(refreshTimer);
@@ -264,8 +360,9 @@
       origDispatch = store.dispatch.bind(store);
       store.dispatch = function (type) {
         var name = nameOf(type);
+        markHydration(name);
         var ret = origDispatch.apply(store, arguments);
-        if (settings.laughterFav && isCollectOrUncollectName(name)) {
+        if (shouldScheduleMutation(name)) {
           Promise.resolve(ret)
             .then(function () {
               scheduleRefresh('vuex-dispatch:' + name);
@@ -280,8 +377,9 @@
       origCommit = store.commit.bind(store);
       store.commit = function (type) {
         var name = nameOf(type);
+        markHydration(name);
         var ret = origCommit.apply(store, arguments);
-        if (settings.laughterFav && isCollectOrUncollectName(name)) {
+        if (shouldScheduleMutation(name)) {
           scheduleRefresh('vuex-commit:' + name);
         }
         return ret;
@@ -291,7 +389,8 @@
     if (typeof store.subscribe === 'function' && !storeUnsub) {
       storeUnsub = store.subscribe(function (mutation) {
         var name = mutation && mutation.type ? mutation.type : '';
-        if (settings.laughterFav && isCollectOrUncollectName(name)) {
+        markHydration(name);
+        if (shouldScheduleMutation(name)) {
           scheduleRefresh('vuex-sub:' + name);
         }
       });
@@ -306,7 +405,7 @@
       bus.$emit = function (event) {
         var name = nameOf(event);
         var ret = origEmit.apply(bus, arguments);
-        if (settings.laughterFav && isCollectOrUncollectName(name) && !isOfficialRefreshEvent(name)) {
+        if (shouldScheduleMutation(name) && !isOfficialRefreshEvent(name)) {
           scheduleRefresh('bus:' + name);
         }
         return ret;
@@ -464,6 +563,207 @@
     };
   }
 
+  function resolveHelperPath() {
+    if (hotfixHelperPath) return hotfixHelperPath;
+    try {
+      if (typeof require !== 'function') return '';
+      var pathMod = require('path');
+      var fsMod = require('fs');
+      var preload = window.bhchatPreload && window.bhchatPreload.plugins;
+      if (preload && typeof preload.listUserPlugins === 'function') {
+        var list = preload.listUserPlugins() || [];
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && list[i].id === PLUGIN_ID && list[i].dir) {
+            var candidate = pathMod.join(list[i].dir, 'hotfix-helper.js');
+            if (fsMod.existsSync(candidate)) {
+              hotfixHelperPath = candidate;
+              return candidate;
+            }
+          }
+        }
+      }
+      if (preload && typeof preload.dataRoot === 'function') {
+        var fallback = pathMod.join(preload.dataRoot(), 'plugins', PLUGIN_ID, 'hotfix-helper.js');
+        if (fsMod.existsSync(fallback)) {
+          hotfixHelperPath = fallback;
+          return fallback;
+        }
+      }
+    } catch (err) {}
+    return '';
+  }
+
+  function loadHotfixHelper() {
+    if (hotfixHelper) return hotfixHelper;
+    var helperPath = resolveHelperPath();
+    if (!helperPath) return null;
+    try {
+      hotfixHelper = require(helperPath);
+      return hotfixHelper;
+    } catch (err) {
+      hotfixStatusText = '加载热更修复模块失败：' + ((err && err.message) || err);
+      return null;
+    }
+  }
+
+  function formatHotfixDiag(diag) {
+    if (!diag) {
+      hotfixAsarText = '热更修复模块不可用';
+      return;
+    }
+    var asar = diag.asar || {};
+    if (!asar.exists) {
+      hotfixAsarText = '未检测到外层 app.asar（当前环境不适用）';
+    } else if (asar.patched) {
+      hotfixAsarText =
+        'app.asar 已修补' + (asar.hasBackup ? '（含干净备份）' : '（无本地备份）');
+    } else if (asar.canPatch) {
+      hotfixAsarText = 'app.asar 未修补（存在官方重命名 EPERM 与僵尸进程风险）';
+    } else {
+      hotfixAsarText = 'app.asar 未修补（暂不支持：' + (asar.reason || 'unknown') + '）';
+    }
+
+    var notes = [];
+    if (diag.lastPatchStatus && diag.lastPatchStatus.action) {
+      var st = diag.lastPatchStatus;
+      notes.push(
+        '最近操作：' +
+          (st.action === 'patch' ? '修补' : '还原') +
+          (st.ok ? '成功' : '失败(' + (st.error || '未知') + ')'),
+      );
+    }
+    var stateIssues = (diag.issues || []).filter(function (item) {
+      return item && item.code !== 'asar-unpatched';
+    });
+    if (stateIssues.length) {
+      notes.push(
+        '发现 ' +
+          stateIssues.length +
+          ' 项状态异常：' +
+          stateIssues.map(function (it) { return it.message; }).join('；'),
+      );
+    } else {
+      notes.push('version.json / hotfix / pendingExeUpdate 状态正常');
+    }
+    hotfixStatusText = notes.join('。');
+  }
+
+  function runHotfixDiagnosis() {
+    var helper = loadHotfixHelper();
+    if (!helper) {
+      hotfixAsarText = '缺少 hotfix-helper.js 或当前环境不支持 Node 文件读写';
+      hotfixStatusText = '热更自检不可用';
+      return null;
+    }
+    try {
+      hotfixDiag = helper.diagnoseHotfixState();
+      formatHotfixDiag(hotfixDiag);
+      return hotfixDiag;
+    } catch (err) {
+      hotfixStatusText = '热更状态自检异常：' + ((err && err.message) || err);
+      return null;
+    }
+  }
+
+  function runHotfixRepair() {
+    var helper = loadHotfixHelper();
+    if (!helper) {
+      notifyToast(false, '未找到热更修复模块');
+      return { ok: false, actions: [], warnings: ['missing-helper'] };
+    }
+    try {
+      var res = helper.repairHotfixState();
+      hotfixDiag = res.diagnosis || helper.diagnoseHotfixState();
+      formatHotfixDiag(hotfixDiag);
+      if (res.actions && res.actions.length) {
+        hotfixStatusText = '已修复：' + res.actions.join('；') + '。' + hotfixStatusText;
+        notifyToast(res.ok, res.ok ? '已修复热更新状态异常' : '部分修复未完成，请看提示');
+      } else {
+        notifyToast(true, '热更新状态正常，无需修复');
+      }
+      if (res.warnings && res.warnings.length) {
+        hotfixStatusText += '；注意：' + res.warnings.join('；');
+      }
+      return res;
+    } catch (err) {
+      var msg = (err && err.message) || String(err);
+      hotfixStatusText = '修复失败：' + msg;
+      notifyToast(false, hotfixStatusText);
+      return { ok: false, actions: [], warnings: [msg] };
+    }
+  }
+
+  function triggerAsarAction(action) {
+    if (hotfixBusy) return Promise.resolve({ ok: false, error: 'busy' });
+    var helper = loadHotfixHelper();
+    var helperPath = resolveHelperPath();
+    if (!helper || !helperPath) {
+      notifyToast(false, '未找到 hotfix-helper.js');
+      return Promise.resolve({ ok: false, error: 'missing-helper' });
+    }
+    var diag = runHotfixDiagnosis();
+    var ctx = (diag && diag.ctx) || helper.resolveRuntimePaths();
+    var asarInfo = helper.inspectAsar(ctx.asarPath);
+    if (action === 'patch' && (asarInfo.patched || !asarInfo.canPatch)) {
+      notifyToast(false, asarInfo.patched ? 'app.asar 已经修补过了' : '当前 app.asar 不支持修补');
+      return Promise.resolve({ ok: false, error: asarInfo.reason || 'cannot-patch' });
+    }
+    if (action === 'restore' && !asarInfo.hasBackup) {
+      notifyToast(false, '未找到 app.asar 干净备份');
+      return Promise.resolve({ ok: false, error: 'missing-backup' });
+    }
+
+    hotfixBusy = true;
+    var appBridge = window.bhchatPreload && window.bhchatPreload.app;
+    var pidPromise =
+      appBridge && typeof appBridge.getMainPid === 'function'
+        ? Promise.resolve(appBridge.getMainPid()).catch(function () { return 0; })
+        : Promise.resolve(0);
+
+    return pidPromise.then(function (mainPid) {
+      var pid = Number(mainPid) || 0;
+      try {
+        var cp = require('child_process');
+        var pathMod = require('path');
+        var childEnv = {};
+        Object.keys(process.env || {}).forEach(function (k) {
+          childEnv[k] = process.env[k];
+        });
+        childEnv.ELECTRON_RUN_AS_NODE = '1';
+        var args = [helperPath, action, '--asar', ctx.asarPath, '--pid', String(pid)];
+        if (ctx.relaunchPath) args.push('--relaunch', ctx.relaunchPath);
+        if (ctx.statusPath) args.push('--log', ctx.statusPath);
+        var child = cp.spawn(process.execPath, args, {
+          cwd: pathMod.dirname(helperPath),
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+          env: childEnv,
+        });
+        child.unref();
+      } catch (spawnErr) {
+        hotfixBusy = false;
+        var errMsg = (spawnErr && spawnErr.message) || String(spawnErr);
+        hotfixStatusText = '拉起脱离修补进程失败：' + errMsg;
+        notifyToast(false, hotfixStatusText);
+        return { ok: false, error: errMsg };
+      }
+
+      if (appBridge && typeof appBridge.quit === 'function') {
+        hotfixStatusText = '正在退出客户端以完成 app.asar ' + (action === 'patch' ? '修补' : '还原') + '并重启…';
+        return Promise.resolve(appBridge.quit()).catch(function () {
+          hotfixBusy = false;
+          notifyToast(true, '请手动从托盘完全退出黑盒语音，后台将自动完成操作并重启');
+          return { ok: true, manualQuit: true };
+        });
+      }
+      hotfixBusy = false;
+      hotfixStatusText = '后台已就绪：请右键托盘退出黑盒语音以完成' + (action === 'patch' ? '修补' : '还原') + '并重启';
+      notifyToast(true, '请右键托盘彻底退出黑盒语音，后台将自动完成并重启');
+      return { ok: true, manualQuit: true };
+    });
+  }
+
   function registerApi() {
     if (!window.BHChat) return;
     window.BHChat.laughterFav = laughterApi();
@@ -473,6 +773,7 @@
           laughterFav: !!settings.laughterFav,
           audioDeviceList: !!settings.audioDeviceList,
           commentRnd: !!settings.commentRnd,
+          hotfixGuard: !!settings.hotfixGuard,
         };
       },
       getStatus: function () {
@@ -480,6 +781,19 @@
       },
       getCommentStatus: function () {
         return lastCommentStatus;
+      },
+      getHotfixStatus: function () {
+        return {
+          asarText: hotfixAsarText,
+          statusText: hotfixStatusText,
+          diagnosis: hotfixDiag,
+        };
+      },
+      diagnoseHotfix: function () {
+        return runHotfixDiagnosis();
+      },
+      repairHotfixState: function () {
+        return runHotfixRepair();
       },
       refreshLaughter: function () {
         refreshLists('manual', { force: true });
@@ -527,8 +841,14 @@
           laughterFav: settings.laughterFav,
           audioDeviceList: settings.audioDeviceList,
           commentRnd: settings.commentRnd,
+          hotfixGuard: settings.hotfixGuard,
           status: lastStatus,
           commentStatus: lastCommentStatus,
+          hotfixAsar: hotfixAsarText,
+          hotfixStatus: hotfixStatusText,
+          canPatchAsar: !!(hotfixDiag && hotfixDiag.asar && !hotfixDiag.asar.patched && hotfixDiag.asar.canPatch),
+          hasAsarBackup: !!(hotfixDiag && hotfixDiag.asar && hotfixDiag.asar.hasBackup),
+          confirmAction: '',
         };
       },
       mounted: function () {
@@ -537,23 +857,45 @@
         this._timer = setInterval(function () {
           self.status = lastStatus;
           self.commentStatus = lastCommentStatus;
+          self.hotfixAsar = hotfixAsarText;
+          self.hotfixStatus = hotfixStatusText;
         }, 800);
       },
       beforeDestroy: function () {
         if (this._timer) clearInterval(this._timer);
+        if (this._confirmTimer) clearTimeout(this._confirmTimer);
       },
       methods: {
         syncFromPlugin: function () {
           this.laughterFav = settings.laughterFav;
           this.audioDeviceList = settings.audioDeviceList;
           this.commentRnd = settings.commentRnd;
+          this.hotfixGuard = settings.hotfixGuard;
           this.status = lastStatus;
           this.commentStatus = lastCommentStatus;
+          this.refreshHotfixFlags();
+        },
+        refreshHotfixFlags: function () {
+          this.hotfixAsar = hotfixAsarText;
+          this.hotfixStatus = hotfixStatusText;
+          var asar = hotfixDiag && hotfixDiag.asar ? hotfixDiag.asar : null;
+          this.canPatchAsar = !!(asar && !asar.patched && asar.canPatch);
+          this.hasAsarBackup = !!(asar && asar.hasBackup);
+        },
+        armConfirm: function (action) {
+          var self = this;
+          this.confirmAction = action;
+          if (this._confirmTimer) clearTimeout(this._confirmTimer);
+          this._confirmTimer = setTimeout(function () {
+            self.confirmAction = '';
+            self._confirmTimer = null;
+          }, 6000);
         },
         persist: function () {
           settings.laughterFav = !!this.laughterFav;
           settings.audioDeviceList = !!this.audioDeviceList;
           settings.commentRnd = !!this.commentRnd;
+          settings.hotfixGuard = !!this.hotfixGuard;
           applyAudioListFix();
           saveSettings();
         },
@@ -569,12 +911,63 @@
           this.commentRnd = !this.commentRnd;
           this.persist();
         },
+        onToggleHotfixGuard: function () {
+          this.hotfixGuard = !this.hotfixGuard;
+          this.persist();
+          if (this.hotfixGuard) {
+            runHotfixDiagnosis();
+            this.refreshHotfixFlags();
+          }
+        },
         onRefresh: function () {
           refreshLists('manual', { force: true });
           this.status = lastStatus;
         },
+        onRepairHotfix: function () {
+          runHotfixRepair();
+          this.refreshHotfixFlags();
+        },
+        onPatchAsar: function () {
+          if (this.confirmAction !== 'patch') {
+            this.armConfirm('patch');
+            return;
+          }
+          this.confirmAction = '';
+          triggerAsarAction('patch');
+          this.refreshHotfixFlags();
+        },
+        onRestoreAsar: function () {
+          if (this.confirmAction !== 'restore') {
+            this.armConfirm('restore');
+            return;
+          }
+          this.confirmAction = '';
+          triggerAsarAction('restore');
+          this.refreshHotfixFlags();
+        },
       },
       render: function (h) {
+        var hotfixButtons = [actionBtn(h, '检测并修复状态', 'secondary', this.onRepairHotfix)];
+        if (this.canPatchAsar) {
+          hotfixButtons.push(
+            actionBtn(
+              h,
+              this.confirmAction === 'patch' ? '再次点击确认修补并重启' : '修补 app.asar 并重启',
+              'primary',
+              this.onPatchAsar,
+            ),
+          );
+        }
+        if (this.hasAsarBackup) {
+          hotfixButtons.push(
+            actionBtn(
+              h,
+              this.confirmAction === 'restore' ? '再次点击确认还原并重启' : '还原 app.asar 备份并重启',
+              'secondary',
+              this.onRestoreAsar,
+            ),
+          );
+        }
         return h('div', [
           h('div', { class: 'cell-title' }, '语音包收藏显示修复'),
           h('div', { class: 'bhchat-list' }, [
@@ -603,6 +996,13 @@
             '桌面发评缺 query _rnd 会提示「缺失参数」。只改签名，不改正文。',
           ),
           h('p', { class: 'bhchat-hint' }, this.commentStatus),
+          h('div', { class: 'cell-title' }, '官方热更新修复'),
+          h('div', { class: 'bhchat-list' }, [
+            toggleRow(h, '启动时自动检测热更新状态异常', this.hotfixGuard, this.onToggleHotfixGuard),
+          ]),
+          h('p', { class: 'bhchat-hint' }, this.hotfixAsar),
+          h('p', { class: 'bhchat-hint' }, this.hotfixStatus),
+          h('div', { class: 'bhchat-actions' }, hotfixButtons),
         ]);
       },
     };
@@ -620,6 +1020,7 @@
   function activate() {
     loadSettings().then(function () {
       applyAudioListFix();
+      if (settings.hotfixGuard) runHotfixDiagnosis();
       registerApi();
       registerPanel();
       startHook();

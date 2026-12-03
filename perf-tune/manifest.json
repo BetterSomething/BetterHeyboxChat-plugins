@@ -1,11 +1,12 @@
 {
   "id": "perf-tune",
-  "name": "内存优化",
-  "version": "1.1.0",
+  "name": "性能优化",
+  "version": "2.0.1",
   "author": "AwCat",
   "repository": "https://github.com/BetterSomething/BetterHeyboxChat-plugins",
-  "desc": "功能不变，闲置时归还工作集、收紧缓存。默认稳妥，高级档可更激进",
+  "desc": "加快进语音房速度、降低软件卡顿，并在后台自动省内存",
   "minClientVersion": "1.56.0",
   "enabled": true,
-  "entry": "index.js"
+  "entry": "index.js",
+  "files": ["engine.js"]
 }
