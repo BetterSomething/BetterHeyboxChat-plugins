@@ -1,5 +1,5 @@
 /**
- * 本机开发桥：在渲染进程开 127.0.0.1 HTTP，给 Cursor MCP 调 eval / Vuex / webpack。
+ * 本机开发桥：在渲染进程开 127.0.0.1 HTTP，给通用 MCP Server（stdio / Streamable HTTP）调 eval / Vuex / webpack。
  * 只绑本机回环；握手文件写 dataRoot，不把用户 pkey 写入存储。
  */
 (function () {
@@ -9,9 +9,23 @@
   var HOST_FILE = 'host.js';
   var HANDSHAKE_NAME = 'heybox-dev-mcp.json';
   var DEFAULT_PORT = 19222;
+  var DEFAULT_HTTP_MCP_PORT = 19223;
   var PORT_SPAN = 20;
   var CONSOLE_CAP = 200;
   var NETWORK_CAP = 80;
+
+  var CONFIG_FORMATS = [
+    { id: 'standard', label: '通用 JSON (mcpServers)' },
+    { id: 'entry', label: '单条片段 (heybox-dev)' },
+    { id: 'vscode', label: 'VS Code (.vscode/mcp.json)' },
+    { id: 'codex', label: 'Codex (config.toml)' },
+    { id: 'cli', label: 'CLI 命令 (claude / codex)' },
+    { id: 'http', label: '本地 HTTP (--http)' },
+  ];
+
+  var FALLBACK_SECRET_RE =
+    /([?&#](?:pkey|token|usersig|user[-_]?sig|authorization|cookie|key|access[-_]?token|refresh[-_]?token|api[-_]?key|apikey|secret|session(?:[-_]?id)?|passwd|password)=)[^&#\s]*/gi;
+  var FALLBACK_BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi;
 
   var server = null;
   var listenPort = 0;
@@ -20,9 +34,11 @@
   var startedAt = '';
   var lastRpcAt = '';
   var rpcCount = 0;
+  var pluginDisabledByUser = false;
   var consoleBuffer = [];
   var networkBuffer = [];
   var hooksInstalled = false;
+  var lifecycleBound = false;
   var origConsole = {};
   var origFetch = null;
   var origXhrOpen = null;
@@ -30,6 +46,14 @@
 
   function getHost() {
     return window.BhchatHeyboxDevMcp || null;
+  }
+
+  function redactConsoleText(text) {
+    var host = getHost();
+    if (host && typeof host.redactText === 'function') return host.redactText(text);
+    return String(text || '')
+      .replace(FALLBACK_SECRET_RE, '$1[redacted]')
+      .replace(FALLBACK_BEARER_RE, '$1[redacted]');
   }
 
   function readPluginFile(rel) {
@@ -136,9 +160,67 @@
     return file;
   }
 
-  function formatMcpConfigSnippet(serverPath) {
+  function formatMcpConfigSnippet(serverPath, format) {
     if (!serverPath) return '';
-    return '"heybox-dev": {\n  "command": "node",\n  "args": [' + JSON.stringify(serverPath) + ']\n}';
+    var kind = String(format || 'standard').toLowerCase();
+    if (kind === 'entry') {
+      return '"heybox-dev": {\n  "command": "node",\n  "args": [' + JSON.stringify(serverPath) + ']\n}';
+    }
+    if (kind === 'vscode') {
+      return JSON.stringify(
+        {
+          servers: {
+            'heybox-dev': {
+              type: 'stdio',
+              command: 'node',
+              args: [serverPath],
+            },
+          },
+        },
+        null,
+        2,
+      );
+    }
+    if (kind === 'codex') {
+      return '[mcp_servers.heybox-dev]\ncommand = "node"\nargs = [' + JSON.stringify(serverPath) + ']';
+    }
+    if (kind === 'cli') {
+      var quoted = JSON.stringify(serverPath);
+      return (
+        '# Claude Code\n' +
+        'claude mcp add heybox-dev -- node ' +
+        quoted +
+        '\n\n# Codex\n' +
+        'codex mcp add heybox-dev -- node ' +
+        quoted
+      );
+    }
+    if (kind === 'http') {
+      var q = JSON.stringify(serverPath);
+      return (
+        '# 启动本地 Streamable HTTP 服务：\n' +
+        'node ' +
+        q +
+        ' --http ' +
+        DEFAULT_HTTP_MCP_PORT +
+        '\n\n# 客户端连接 URL：\n' +
+        'http://127.0.0.1:' +
+        DEFAULT_HTTP_MCP_PORT +
+        '/mcp'
+      );
+    }
+    return JSON.stringify(
+      {
+        mcpServers: {
+          'heybox-dev': {
+            command: 'node',
+            args: [serverPath],
+          },
+        },
+      },
+      null,
+      2,
+    );
   }
 
   function handshakePath() {
@@ -213,6 +295,7 @@
     } catch (err2) {
       text = '';
     }
+    text = redactConsoleText(text);
     consoleBuffer.push({
       t: new Date().toISOString(),
       level: level,
@@ -267,10 +350,14 @@
       XMLHttpRequest.prototype.send = function () {
         var xhr = this;
         if (xhr.__bhchatDev) xhr.__bhchatDev.started = Date.now();
-        xhr.addEventListener('loadend', function () {
-          var meta = xhr.__bhchatDev || {};
-          pushNetwork(meta.method || 'GET', meta.url || '', xhr.status, Date.now() - (meta.started || Date.now()));
-        });
+        xhr.addEventListener(
+          'loadend',
+          function () {
+            var meta = xhr.__bhchatDev || {};
+            pushNetwork(meta.method || 'GET', meta.url || '', xhr.status, Date.now() - (meta.started || Date.now()));
+          },
+          { once: true },
+        );
         return origXhrSend.apply(this, arguments);
       };
     }
@@ -281,10 +368,10 @@
     networkBuffer.push({
       t: new Date().toISOString(),
       method: String(method || 'GET').toUpperCase(),
-      url: host ? host.redactUrl(url) : String(url || ''),
+      url: host ? host.redactUrl(url) : String(url || '').replace(FALLBACK_SECRET_RE, '$1[redacted]'),
       status: Number(status) || 0,
       ms: Number(ms) || 0,
-      error: error ? String(error) : '',
+      error: error ? redactConsoleText(error) : '',
     });
     if (networkBuffer.length > NETWORK_CAP) networkBuffer.splice(0, networkBuffer.length - NETWORK_CAP);
   }
@@ -327,7 +414,14 @@
   }
 
   function handleHttp(req, res) {
-    if (req.socket && req.socket.remoteAddress && req.socket.remoteAddress !== '127.0.0.1' && req.socket.remoteAddress !== '::1' && req.socket.remoteAddress !== ':ffff:127.0.0.1') {
+    if (
+      req.socket &&
+      req.socket.remoteAddress &&
+      req.socket.remoteAddress !== '127.0.0.1' &&
+      req.socket.remoteAddress !== '::1' &&
+      req.socket.remoteAddress !== '::ffff:127.0.0.1' &&
+      req.socket.remoteAddress !== ':ffff:127.0.0.1'
+    ) {
       sendJson(res, 403, { ok: false, error: '只接受本机连接' });
       return;
     }
@@ -392,6 +486,7 @@
       lastError = '渲染进程没有 Node http，无法开桥';
       return Promise.resolve(false);
     }
+    pluginDisabledByUser = false;
     return stopServer().then(function () {
       token = randomToken();
       lastError = '';
@@ -439,6 +534,9 @@
         s.close(function () {
           resolve();
         });
+        if (typeof s.closeAllConnections === 'function') {
+          s.closeAllConnections();
+        }
       } catch (err) {
         resolve();
       }
@@ -447,13 +545,35 @@
 
   function copyText(text) {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      return navigator.clipboard.writeText(text);
+      return navigator.clipboard.writeText(text).catch(function () {
+        return fallbackCopyText(text);
+      });
     }
-    return Promise.resolve();
+    return fallbackCopyText(text);
+  }
+
+  function fallbackCopyText(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = String(text || '');
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Promise.resolve();
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   function statusText() {
     if (lastError) return lastError;
+    if (pluginDisabledByUser && !listenPort) {
+      return '插件已停用，桥接端口已关闭（重启客户端后完全卸载）';
+    }
     if (listenPort) {
       return (
         '监听 127.0.0.1:' +
@@ -478,6 +598,7 @@
           port: listenPort,
           url: listenPort ? 'http://127.0.0.1:' + listenPort : '',
           handshake: handshakePath(),
+          mcpServer: mcpServerPath(),
           rpcCount: rpcCount,
           lastRpcAt: lastRpcAt,
           error: lastError,
@@ -488,13 +609,34 @@
     };
   }
 
+  function bindLifecycle() {
+    if (lifecycleBound || !window.BHChat || typeof window.BHChat.on !== 'function') return;
+    lifecycleBound = true;
+    window.BHChat.on('plugin-enabled-changed', function (ev) {
+      if (!ev || ev.id !== PLUGIN_ID) return;
+      if (ev.enabled === false || ev.uninstalled) {
+        pluginDisabledByUser = true;
+        stopServer();
+      } else if (ev.enabled === true) {
+        pluginDisabledByUser = false;
+        startServer();
+      }
+    });
+  }
+
   function buildPanelComponent() {
     return {
       name: 'BhchatHeyboxDevMcpPanel',
       data: function () {
+        var serverPath = mcpServerPath();
         return {
           status: statusText(),
           listening: !!listenPort,
+          format: 'standard',
+          notice: '',
+          serverPath: serverPath,
+          handshake: handshakePath(),
+          snippet: formatMcpConfigSnippet(serverPath, 'standard'),
         };
       },
       mounted: function () {
@@ -502,15 +644,32 @@
         this._timer = setInterval(function () {
           self.status = statusText();
           self.listening = !!listenPort;
+          self.handshake = handshakePath();
         }, 800);
       },
       beforeDestroy: function () {
         if (this._timer) clearInterval(this._timer);
       },
       methods: {
+        onFormatChange: function (e) {
+          var next = (e && e.target && e.target.value) || 'standard';
+          this.format = next;
+          this.serverPath = mcpServerPath();
+          this.snippet = formatMcpConfigSnippet(this.serverPath, next);
+          this.notice = '';
+        },
         onRestart: function () {
           var self = this;
+          this.notice = '';
           startServer().then(function () {
+            self.status = statusText();
+            self.listening = !!listenPort;
+          });
+        },
+        onStop: function () {
+          var self = this;
+          this.notice = '';
+          stopServer().then(function () {
             self.status = statusText();
             self.listening = !!listenPort;
           });
@@ -523,50 +682,124 @@
         onCopyConfig: function () {
           var self = this;
           var serverPath = mcpServerPath();
-          var snippet = formatMcpConfigSnippet(serverPath);
+          var snippet = formatMcpConfigSnippet(serverPath, self.format);
           if (!snippet) {
-            self.status = '未找到已安装的 mcp-server.mjs';
+            self.notice = '未找到已安装的 mcp-server.mjs';
             return;
           }
-          copyText(snippet).then(function () {
-            self.status = '已复制 Cursor mcp.json 片段（token 仍只在握手文件里）';
-          });
+          self.snippet = snippet;
+          copyText(snippet).then(
+            function () {
+              self.notice = '已复制配置（token 仍在握手文件里）';
+            },
+            function () {
+              self.notice = '没写进剪贴板，从下面预览框手动复制吧';
+            },
+          );
         },
       },
       render: function (h) {
+        var self = this;
         return h('div', [
           h('div', { class: 'cell-title' }, '开发调试 MCP'),
-          h('p', { class: 'text-tx-2 text-[13px]' }, '本机 127.0.0.1 HTTP 桥。Cursor 读 dataRoot 握手文件，不要把 token 提交仓库。'),
+          h(
+            'p',
+            { class: 'text-tx-2 text-[13px]' },
+            '本机 127.0.0.1 HTTP 桥，走通用 MCP（stdio / --http），Cursor、Claude、Codex、VS Code 等都能连。token 只写在 dataRoot 握手文件里，别提交仓库。',
+          ),
           h('div', { class: 'bhchat-actions' }, [
             h(
               'button',
               {
                 class: { 'bhchat-btn': true, 'bhchat-btn-primary': true },
                 attrs: { type: 'button' },
-                on: { click: this.onRestart },
+                on: { click: self.onRestart },
               },
-              this.listening ? '重启桥接' : '启动桥接',
+              self.listening ? '重启桥接' : '启动桥接',
             ),
+            self.listening
+              ? h(
+                  'button',
+                  {
+                    class: { 'bhchat-btn': true, 'bhchat-btn-secondary': true },
+                    attrs: { type: 'button' },
+                    on: { click: self.onStop },
+                  },
+                  '停止桥接',
+                )
+              : null,
             h(
               'button',
               {
                 class: { 'bhchat-btn': true, 'bhchat-btn-secondary': true },
                 attrs: { type: 'button' },
-                on: { click: this.onOpen },
+                on: { click: self.onOpen },
               },
               '打开 DevTools',
             ),
-            h(
-              'button',
-              {
-                class: { 'bhchat-btn': true, 'bhchat-btn-secondary': true },
-                attrs: { type: 'button' },
-                on: { click: this.onCopyConfig },
-              },
-              '复制 MCP 配置',
-            ),
           ]),
-          h('div', { class: 'bhchat-hint' }, this.status || ''),
+          h('div', { class: 'bhchat-list', style: { marginTop: '8px' } }, [
+            h('div', { class: 'row' }, [
+              h('div', { class: 'bhchat-row-text' }, [
+                h('div', '配置格式'),
+                h('div', { class: 'bhchat-row-sub' }, '选好客户端格式，点右侧复制即可'),
+              ]),
+              h('div', { class: 'bhchat-row-actions' }, [
+                h(
+                  'select',
+                  {
+                    class: 'bhchat-native-select',
+                    domProps: { value: self.format },
+                    on: { change: self.onFormatChange },
+                  },
+                  CONFIG_FORMATS.map(function (item) {
+                    return h('option', { attrs: { value: item.id } }, item.label);
+                  }),
+                ),
+                h(
+                  'button',
+                  {
+                    class: { 'bhchat-btn': true, 'bhchat-btn-secondary': true, 'bhchat-btn-compact': true },
+                    attrs: { type: 'button' },
+                    on: { click: self.onCopyConfig },
+                  },
+                  '复制配置',
+                ),
+              ]),
+            ]),
+            h('div', { class: 'row' }, [
+              h('div', { class: 'bhchat-row-text' }, [
+                h('div', '桥接状态'),
+                h('div', { class: 'bhchat-row-sub' }, self.status || ''),
+              ]),
+            ]),
+            h('div', { class: 'row' }, [
+              h('div', { class: 'bhchat-row-text' }, [
+                h('div', 'MCP 服务脚本'),
+                h('div', { class: 'bhchat-row-sub' }, self.serverPath || '未找到 mcp-server.mjs'),
+              ]),
+            ]),
+          ]),
+          self.notice ? h('div', { class: 'bhchat-hint', style: { marginTop: '8px' } }, self.notice) : null,
+          self.snippet
+            ? h('div', { class: 'bhchat-field', style: { marginTop: '8px' } }, [
+                h('div', { class: 'bhchat-field-label' }, '配置预览'),
+                h('textarea', {
+                  class: 'bhchat-native-input',
+                  style: {
+                    height: 'auto',
+                    minHeight: '110px',
+                    padding: '8px 10px',
+                    fontFamily: 'Consolas, Menlo, monospace',
+                    fontSize: '12px',
+                    lineHeight: '1.45',
+                    resize: 'vertical',
+                  },
+                  attrs: { readonly: 'readonly', rows: 6 },
+                  domProps: { value: self.snippet },
+                }),
+              ])
+            : null,
         ]);
       },
     };
@@ -576,6 +809,7 @@
     if (!ensureHost()) lastError = lastError || 'host.js 未注入';
     installHooks();
     registerApi();
+    bindLifecycle();
     if (window.BHChat && window.BHChat.registerPanel) {
       window.BHChat.registerPanel({
         id: PLUGIN_ID,

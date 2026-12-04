@@ -15,9 +15,18 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  var SECRET_KEY_RE =
-    /^(pkey|password|passwd|secret|token|usersig|user_sig|authorization|cookie|set-cookie|private_map_key|privatemapkey|session|access_token|refresh_token|api_key|apikey)$/i;
-  var SECRET_QUERY_RE = /([?&](?:pkey|token|usersig|user_sig|authorization|cookie|key)=)[^&]*/gi;
+  var SECRET_EXACT_RE =
+    /^(pkey|password|passwd|secret|token|usersig|user[-_]?sig|authorization|cookie|set[-_]?cookie|private[-_]?map[-_]?key|privatemapkey|session|session[-_]?id|sessionid|access[-_]?token|refresh[-_]?token|api[-_]?key|apikey|credential|credentials|csrf|xsrf)$/i;
+  var SECRET_PART_RE =
+    /(?:^|[_-])(pkey|password|passwd|secret|token|usersig|user[-_]?sig|authorization|cookie|set[-_]?cookie|private[-_]?map[-_]?key|privatemapkey|access[-_]?token|refresh[-_]?token|api[-_]?key|apikey|session[-_]?id|sessionid|credential|credentials)(?:$|[_-])/i;
+  var SECRET_CAMEL_RE =
+    /(?:^|[a-z0-9])(Pkey|Password|Passwd|Secret|Token|UserSig|Authorization|Cookie|PrivateMapKey|AccessToken|RefreshToken|ApiKey|SessionId|Credential|Credentials)(?=$|[A-Z0-9_-])/;
+  var SECRET_QUERY_RE =
+    /([?&#](?:pkey|token|usersig|user[-_]?sig|authorization|cookie|key|access[-_]?token|refresh[-_]?token|api[-_]?key|apikey|secret|session(?:[-_]?id)?|passwd|password)=)[^&#\s]*/gi;
+  var BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi;
+  var SECRET_KV_RE =
+    /((?:["']?(?:pkey|password|passwd|secret|token|usersig|user[-_]?sig|authorization|cookie|set[-_]?cookie|private[-_]?map[-_]?key|access[-_]?token|refresh[-_]?token|api[-_]?key|apikey|session[-_]?id)["']?\s*[:=]\s*["']?))([^"'\s,;}\]]+)/gi;
+
   var DEFAULT_MAX_DEPTH = 5;
   var DEFAULT_MAX_KEYS = 80;
   var DEFAULT_MAX_ARRAY = 40;
@@ -30,11 +39,20 @@
   }
 
   function isSecretKey(name) {
-    return SECRET_KEY_RE.test(asText(name));
+    var key = asText(name).trim();
+    if (!key) return false;
+    return SECRET_EXACT_RE.test(key) || SECRET_PART_RE.test(key) || SECRET_CAMEL_RE.test(key);
   }
 
   function redactUrl(text) {
     return asText(text).replace(SECRET_QUERY_RE, '$1[redacted]');
+  }
+
+  function redactText(text) {
+    var out = redactUrl(asText(text));
+    out = out.replace(BEARER_RE, '$1[redacted]');
+    out = out.replace(SECRET_KV_RE, '$1[redacted]');
+    return out;
   }
 
   function truncate(text, max) {
@@ -71,7 +89,7 @@
     }
     var text = '';
     try {
-      text = truncate((el.textContent || '').replace(/\s+/g, ' ').trim(), 120);
+      text = truncate(redactText((el.textContent || '').replace(/\s+/g, ' ').trim()), 120);
     } catch (err2) {
       /* ignore */
     }
@@ -124,12 +142,12 @@
     }
 
     function walk(cur, depth, key) {
-      if (key && isSecretKey(key) && !opts.keepSecrets) return '[redacted]';
+      if (key && isSecretKey(key)) return '[redacted]';
       if (cur == null) return cur;
       var t = typeof cur;
       if (t === 'string') {
-        if (/^https?:\/\//i.test(cur) || /^rtmps?:\/\//i.test(cur)) return redactUrl(truncate(cur, maxString));
-        return truncate(cur, maxString);
+        if (/^(?:https?|wss?|rtmps?):\/\//i.test(cur)) return redactUrl(truncate(cur, maxString));
+        return truncate(redactText(cur), maxString);
       }
       if (t === 'number' || t === 'boolean') return cur;
       if (t === 'bigint') return String(cur) + 'n';
@@ -139,8 +157,8 @@
       if (cur instanceof Error) {
         return {
           $error: cur.name || 'Error',
-          message: asText(cur.message),
-          stack: truncate(cur.stack || '', 2000),
+          message: redactText(asText(cur.message)),
+          stack: truncate(redactText(cur.stack || ''), 2000),
         };
       }
       if (typeof Date !== 'undefined' && cur instanceof Date) return cur.toISOString();
@@ -211,6 +229,7 @@
       }
       var key = parts[i];
       if (!(key in cur)) return { ok: false, error: '没有字段：' + parts.slice(0, i + 1).join('.') };
+      if (isSecretKey(key)) return { ok: true, value: '[redacted]' };
       cur = cur[key];
     }
     return { ok: true, value: cur };
@@ -223,7 +242,7 @@
     var env = {};
     if (proc && proc.env) {
       Object.keys(proc.env).forEach(function (key) {
-        env[key] = isSecretKey(key) ? '[redacted]' : asText(proc.env[key]);
+        env[key] = isSecretKey(key) ? '[redacted]' : redactText(asText(proc.env[key]));
       });
     }
     var loc = w && w.location ? w.location : {};
@@ -266,6 +285,10 @@
     }
     var exports = {};
     keys.slice(0, 60).forEach(function (key) {
+      if (isSecretKey(key)) {
+        exports[key] = '[redacted]';
+        return;
+      }
       var val;
       try {
         val = mod[key];
@@ -276,6 +299,7 @@
       var t = typeof val;
       if (t === 'function') exports[key] = describeFn(val);
       else if (t === 'object' && val) exports[key] = { type: 'object', keys: Object.keys(val).slice(0, 20) };
+      else if (t === 'string') exports[key] = redactText(val);
       else exports[key] = val;
     });
     return {
@@ -382,7 +406,7 @@
       var item = describeDom(el) || {};
       if (mode === 'html') {
         try {
-          item.html = truncate(el.outerHTML || '', 4000);
+          item.html = truncate(redactText(el.outerHTML || ''), 4000);
         } catch (err2) {
           item.html = '';
         }
@@ -391,7 +415,7 @@
         item.attrs = {};
         for (var j = 0; j < el.attributes.length && j < 30; j++) {
           var attr = el.attributes[j];
-          item.attrs[attr.name] = isSecretKey(attr.name) ? '[redacted]' : truncate(attr.value, 200);
+          item.attrs[attr.name] = isSecretKey(attr.name) ? '[redacted]' : truncate(redactText(attr.value), 200);
         }
       }
       list.push(item);
@@ -500,7 +524,11 @@
           return { ok: true, data: serialize(value, params) };
         })
         .catch(function (err) {
-          return { ok: false, error: asText(err && err.message), stack: truncate((err && err.stack) || '', 2000) };
+          return {
+            ok: false,
+            error: redactText(asText(err && err.message)),
+            stack: truncate(redactText((err && err.stack) || ''), 2000),
+          };
         });
     }
 
@@ -558,12 +586,27 @@
     }
 
     if (method === 'console') {
-      var logs = (ctx.consoleBuffer || []).slice(-(Number(params.limit) || 80));
+      var logs = (ctx.consoleBuffer || []).slice(-(Number(params.limit) || 80)).map(function (entry) {
+        return {
+          t: entry && entry.t ? entry.t : '',
+          level: entry && entry.level ? entry.level : 'log',
+          text: redactText(entry && entry.text ? entry.text : ''),
+        };
+      });
       return ok(logs);
     }
 
     if (method === 'network') {
-      var net = (ctx.networkBuffer || []).slice(-(Number(params.limit) || 50));
+      var net = (ctx.networkBuffer || []).slice(-(Number(params.limit) || 50)).map(function (entry) {
+        return {
+          t: entry && entry.t ? entry.t : '',
+          method: entry && entry.method ? entry.method : 'GET',
+          url: redactUrl(entry && entry.url ? entry.url : ''),
+          status: entry && entry.status ? entry.status : 0,
+          ms: entry && entry.ms ? entry.ms : 0,
+          error: entry && entry.error ? redactText(entry.error) : '',
+        };
+      });
       return ok(net);
     }
 
@@ -613,7 +656,7 @@
         dataRoot: asText(dataRoot),
         cwd: proc && typeof proc.cwd === 'function' ? proc.cwd() : '',
         execPath: proc ? asText(proc.execPath || '') : '',
-        href: w && w.location ? asText(w.location.href) : '',
+        href: w && w.location ? redactUrl(asText(w.location.href)) : '',
       });
     }
 
@@ -621,9 +664,10 @@
   }
 
   return {
-    SECRET_KEY_RE: SECRET_KEY_RE,
+    SECRET_EXACT_RE: SECRET_EXACT_RE,
     isSecretKey: isSecretKey,
     redactUrl: redactUrl,
+    redactText: redactText,
     serialize: serialize,
     walkPath: walkPath,
     collectEnv: collectEnv,
