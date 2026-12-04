@@ -81,13 +81,32 @@
     31: true,
   };
 
+  var EDGE_VOICES = [
+    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓（温暖女声）' },
+    { id: 'zh-CN-YunxiNeural', label: '云希（阳光男声）' },
+    { id: 'zh-CN-YunjianNeural', label: '云健（沉稳男声）' },
+    { id: 'zh-CN-XiaoyiNeural', label: '晓伊（活泼女声）' },
+    { id: 'zh-CN-YunyangNeural', label: '云扬（新闻男声）' },
+    { id: 'zh-CN-liaoning-XiaobeiNeural', label: '晓北（东北话女声）' },
+    { id: 'zh-CN-shaanxi-XiaoniNeural', label: '晓妮（陕西话女声）' },
+    { id: 'zh-HK-HiuGaaiNeural', label: '晓佳（粤语女声）' },
+    { id: 'zh-TW-HsiaoChenNeural', label: '晓臻（台湾女声）' },
+    { id: 'en-US-EmmaMultilingualNeural', label: 'Emma（多语种女声）' },
+  ];
+
   var DEFAULTS = {
+    engine: 'edge',
+    edgeVoice: 'zh-CN-XiaoxiaoNeural',
+    systemVoice: '',
     rate: 1,
     volume: 1,
     speakName: true,
   };
 
   var settings = {
+    engine: DEFAULTS.engine,
+    edgeVoice: DEFAULTS.edgeVoice,
+    systemVoice: DEFAULTS.systemVoice,
     rate: DEFAULTS.rate,
     volume: DEFAULTS.volume,
     speakName: DEFAULTS.speakName,
@@ -96,8 +115,13 @@
   var storeNs = null;
   var queue = [];
   var speaking = false;
+  var playGeneration = 0;
   var currentUtterance = null;
+  var currentAudio = null;
+  var currentAudioUrl = '';
+  var watchdogTimer = null;
   var resumeTimer = null;
+  var edgeFallbackWarned = false;
   var seenKeys = {};
   var seenCount = 0;
   var lastScopeKey = '';
@@ -125,7 +149,13 @@
 
   function normalizeSettings(raw) {
     raw = raw && typeof raw === 'object' ? raw : {};
+    var engine = raw.engine === 'system' ? 'system' : 'edge';
+    var edgeVoice = typeof raw.edgeVoice === 'string' && raw.edgeVoice ? raw.edgeVoice : DEFAULTS.edgeVoice;
+    var systemVoice = typeof raw.systemVoice === 'string' ? raw.systemVoice : '';
     return {
+      engine: engine,
+      edgeVoice: edgeVoice,
+      systemVoice: systemVoice,
       rate: clamp(raw.rate != null ? raw.rate : DEFAULTS.rate, 0.5, 2),
       volume: clamp(raw.volume != null ? raw.volume : DEFAULTS.volume, 0, 1),
       speakName: raw.speakName !== false,
@@ -148,6 +178,9 @@
     var ns = getNs();
     if (!ns) return Promise.resolve();
     return ns.set(STORAGE_KEY, {
+      engine: settings.engine,
+      edgeVoice: settings.edgeVoice,
+      systemVoice: settings.systemVoice,
       rate: settings.rate,
       volume: settings.volume,
       speakName: settings.speakName,
@@ -341,10 +374,84 @@
     return window.speechSynthesis || null;
   }
 
+  function getEdgeBridge() {
+    var api = window.bhchatPreload && window.bhchatPreload.tts;
+    return api && typeof api.edgeSpeak === 'function' ? api : null;
+  }
+
+  function hasAnyTts() {
+    return !!(getEdgeBridge() || getSynth());
+  }
+
+  function listSystemVoices() {
+    var synth = getSynth();
+    if (!synth || typeof synth.getVoices !== 'function') return [];
+    try {
+      return synth.getVoices() || [];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function pickSystemVoice() {
+    var voices = listSystemVoices();
+    if (!voices.length) return null;
+    if (settings.systemVoice) {
+      for (var i = 0; i < voices.length; i++) {
+        if (voices[i] && voices[i].voiceURI === settings.systemVoice) return voices[i];
+      }
+    }
+    for (var j = 0; j < voices.length; j++) {
+      var v = voices[j];
+      if (v && /^zh[-_]CN/i.test(String(v.lang || ''))) return v;
+    }
+    for (var k = 0; k < voices.length; k++) {
+      var v2 = voices[k];
+      if (v2 && /^zh/i.test(String(v2.lang || ''))) return v2;
+    }
+    return null;
+  }
+
+  function clearWatchdog() {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  function stopResumeWatch() {
+    if (resumeTimer) {
+      clearInterval(resumeTimer);
+      resumeTimer = null;
+    }
+  }
+
+  function cleanupAudio() {
+    if (currentAudio) {
+      try {
+        currentAudio.onended = null;
+        currentAudio.onerror = null;
+        currentAudio.pause();
+        currentAudio.src = '';
+      } catch (err) {}
+      currentAudio = null;
+    }
+    if (currentAudioUrl) {
+      try {
+        URL.revokeObjectURL(currentAudioUrl);
+      } catch (err) {}
+      currentAudioUrl = '';
+    }
+  }
+
   function stopSpeaking() {
+    playGeneration++;
     queue = [];
     speaking = false;
     currentUtterance = null;
+    clearWatchdog();
+    stopResumeWatch();
+    cleanupAudio();
     var synth = getSynth();
     if (synth) {
       try {
@@ -358,7 +465,7 @@
     if (resumeTimer) return;
     resumeTimer = setInterval(function () {
       var synth = getSynth();
-      if (speaking && synth && synth.speaking && synth.paused) {
+      if (speaking && currentUtterance && synth && synth.speaking && synth.paused) {
         try {
           synth.resume();
         } catch (err) {}
@@ -366,43 +473,162 @@
     }, 4000);
   }
 
-  function speakNext() {
-    if (speaking) return;
+  function finishCurrent(gen) {
+    if (gen !== playGeneration) return;
+    clearWatchdog();
+    stopResumeWatch();
+    cleanupAudio();
+    currentUtterance = null;
+    speaking = false;
+    if (!queue.length) lastStatus = '空闲';
+    speakNext();
+  }
+
+  function speakWithSystem(text, gen) {
+    if (gen !== playGeneration) return;
     var synth = getSynth();
     if (!synth) {
-      hookStatus = '当前环境没有 Web Speech API';
-      queue = [];
+      if (!getEdgeBridge()) {
+        hookStatus = '当前环境没有可用 TTS 引擎';
+      }
+      finishCurrent(gen);
       return;
     }
-    if (!queue.length) return;
-
-    var item = queue.shift();
-    var utter = new SpeechSynthesisUtterance(item.text);
+    var utter = new SpeechSynthesisUtterance(text);
     utter.lang = 'zh-CN';
+    var chosen = pickSystemVoice();
+    if (chosen) utter.voice = chosen;
     utter.rate = settings.rate;
     utter.volume = settings.volume;
     utter.pitch = 1;
     currentUtterance = utter;
-    speaking = true;
-    lastStatus = '朗读中：' + item.text;
+    lastStatus = '系统 TTS 朗读中：' + text;
 
     var done = function () {
-      if (currentUtterance !== utter) return;
-      speaking = false;
-      currentUtterance = null;
-      if (!queue.length) lastStatus = '空闲';
-      speakNext();
+      if (gen !== playGeneration || currentUtterance !== utter) return;
+      finishCurrent(gen);
     };
     utter.onend = done;
     utter.onerror = done;
+
+    var maxMs = Math.max(15000, Math.min(60000, text.length * 600 + 8000));
+    watchdogTimer = setTimeout(function () {
+      if (gen !== playGeneration || currentUtterance !== utter) return;
+      try {
+        synth.cancel();
+      } catch (err) {}
+      done();
+    }, maxMs);
 
     try {
       if (synth.paused) synth.resume();
       synth.speak(utter);
       startResumeWatch();
     } catch (err) {
-      console.warn('[BetterHeyboxChat] channel-tts speak failed:', err);
+      console.warn('[BetterHeyboxChat] channel-tts system speak failed:', err);
       done();
+    }
+  }
+
+  function playAudioBuffer(audioBytes, mime, text, gen) {
+    if (gen !== playGeneration) return;
+    try {
+      var blob = new Blob([audioBytes], { type: mime || 'audio/mpeg' });
+      var url = URL.createObjectURL(blob);
+      currentAudioUrl = url;
+      var audio = new Audio(url);
+      audio.volume = settings.volume;
+      currentAudio = audio;
+      lastStatus = 'Edge TTS 朗读中：' + text;
+
+      var done = function () {
+        if (gen !== playGeneration || currentAudio !== audio) return;
+        finishCurrent(gen);
+      };
+      audio.onended = done;
+      audio.onerror = function () {
+        if (gen !== playGeneration || currentAudio !== audio) return;
+        console.warn('[BetterHeyboxChat] channel-tts audio play error, falling back to system TTS');
+        cleanupAudio();
+        clearWatchdog();
+        speakWithSystem(text, gen);
+      };
+
+      watchdogTimer = setTimeout(function () {
+        if (gen !== playGeneration || currentAudio !== audio) return;
+        done();
+      }, 45000);
+
+      var playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(function (err) {
+          if (gen !== playGeneration || currentAudio !== audio) return;
+          console.warn('[BetterHeyboxChat] channel-tts audio.play() rejected:', err);
+          cleanupAudio();
+          clearWatchdog();
+          speakWithSystem(text, gen);
+        });
+      }
+    } catch (err) {
+      console.warn('[BetterHeyboxChat] channel-tts audio setup failed:', err);
+      speakWithSystem(text, gen);
+    }
+  }
+
+  function speakWithEdge(text, gen) {
+    var bridge = getEdgeBridge();
+    if (!bridge) {
+      if (!edgeFallbackWarned) {
+        edgeFallbackWarned = true;
+        console.warn('[BetterHeyboxChat] bhchatPreload.tts 不可用，自动降级为系统 TTS');
+      }
+      speakWithSystem(text, gen);
+      return;
+    }
+    lastStatus = 'Edge TTS 合成中…';
+    bridge
+      .edgeSpeak({
+        text: text,
+        voice: settings.edgeVoice,
+        rate: settings.rate,
+        timeoutMs: 10000,
+      })
+      .then(function (res) {
+        if (gen !== playGeneration) return;
+        if (res && res.ok && res.audio && res.audio.length) {
+          playAudioBuffer(res.audio, res.mime, text, gen);
+          return;
+        }
+        console.warn(
+          '[BetterHeyboxChat] channel-tts edgeSpeak failed, fallback to system:',
+          res && res.error ? res.error : 'unknown',
+        );
+        speakWithSystem(text, gen);
+      })
+      .catch(function (err) {
+        if (gen !== playGeneration) return;
+        console.warn('[BetterHeyboxChat] channel-tts edgeSpeak error, fallback to system:', err);
+        speakWithSystem(text, gen);
+      });
+  }
+
+  function speakNext() {
+    if (speaking) return;
+    if (!hasAnyTts()) {
+      hookStatus = '当前环境没有可用 TTS 引擎';
+      queue = [];
+      return;
+    }
+    if (!queue.length) return;
+
+    var item = queue.shift();
+    var gen = playGeneration;
+    speaking = true;
+
+    if (settings.engine === 'edge') {
+      speakWithEdge(item.text, gen);
+    } else {
+      speakWithSystem(item.text, gen);
     }
   }
 
@@ -538,6 +764,9 @@
       test: speakTest,
       getSettings: function () {
         return {
+          engine: settings.engine,
+          edgeVoice: settings.edgeVoice,
+          systemVoice: settings.systemVoice,
           rate: settings.rate,
           volume: settings.volume,
           speakName: settings.speakName,
@@ -551,23 +780,64 @@
       name: 'BhchatChannelTtsPanel',
       data: function () {
         return {
+          engine: settings.engine,
+          edgeVoice: settings.edgeVoice,
+          systemVoice: settings.systemVoice,
           rate: settings.rate,
           volume: Math.round(settings.volume * 100),
           speakName: settings.speakName,
+          hasEdge: !!getEdgeBridge(),
           hasSynth: !!getSynth(),
+          systemVoices: [],
+          _onVoicesChanged: null,
         };
       },
       mounted: function () {
         this.syncFromPlugin();
+        var synth = getSynth();
+        if (synth && typeof synth.addEventListener === 'function') {
+          var self = this;
+          this._onVoicesChanged = function () {
+            self.refreshSystemVoices();
+          };
+          synth.addEventListener('voiceschanged', this._onVoicesChanged);
+        }
+      },
+      beforeDestroy: function () {
+        var synth = getSynth();
+        if (synth && this._onVoicesChanged && typeof synth.removeEventListener === 'function') {
+          synth.removeEventListener('voiceschanged', this._onVoicesChanged);
+        }
       },
       methods: {
+        refreshSystemVoices: function () {
+          var raw = listSystemVoices();
+          var list = [];
+          for (var i = 0; i < raw.length; i++) {
+            var v = raw[i];
+            if (!v || !v.voiceURI) continue;
+            list.push({
+              uri: v.voiceURI,
+              label: (v.name || v.voiceURI) + (v.lang ? ' (' + v.lang + ')' : ''),
+            });
+          }
+          this.systemVoices = list;
+        },
         syncFromPlugin: function () {
+          this.engine = settings.engine;
+          this.edgeVoice = settings.edgeVoice;
+          this.systemVoice = settings.systemVoice;
           this.rate = settings.rate;
           this.volume = Math.round(settings.volume * 100);
           this.speakName = settings.speakName;
+          this.hasEdge = !!getEdgeBridge();
           this.hasSynth = !!getSynth();
+          this.refreshSystemVoices();
         },
         persist: function () {
+          settings.engine = this.engine === 'system' ? 'system' : 'edge';
+          settings.edgeVoice = this.edgeVoice || DEFAULTS.edgeVoice;
+          settings.systemVoice = this.systemVoice || '';
           settings.rate = clamp(Number(this.rate), 0.5, 2);
           settings.volume = clamp(this.volume / 100, 0, 1);
           settings.speakName = !!this.speakName;
@@ -592,6 +862,7 @@
       },
       render: function (h) {
         var self = this;
+        var hasAny = this.hasEdge || this.hasSynth;
         function rangeStyle(value, min, max) {
           var pct = ((Number(value) - min) / (max - min)) * 100;
           return {
@@ -623,60 +894,140 @@
         var children = [
           h('div', { class: 'cell-title' }, '频道文字消息 TTS'),
         ];
-        if (!this.hasSynth) {
-          children.push(h('p', { class: 'bhchat-warn' }, '当前环境没有 Web Speech API，无法朗读。'));
-        }
-        children.push(
-          h('div', { class: 'bhchat-list' }, [
-            h('div', { class: 'row' }, [
-              h('span', '语速'),
-              h('input', {
-                class: 'bhchat-native-input bhchat-input-compact',
-                attrs: { type: 'number', min: '0.5', max: '2', step: '0.05' },
-                domProps: { value: this.rate },
-                on: {
-                  input: this.onRateInput,
-                  change: this.onRateCommit,
-                  blur: this.onRateCommit,
-                },
-              }),
-            ]),
-            h('div', { class: 'row' }, [
-              h('span', '音量 ' + this.volume + '%'),
-              h('input', {
-                class: 'bhchat-native-range',
-                style: rangeStyle(this.volume, 0, 100),
-                attrs: { type: 'range', min: '0', max: '100' },
-                domProps: { value: String(this.volume) },
-                on: {
-                  input: function (e) {
-                    self.volume = Number(e.target.value);
-                    self.persist();
-                  },
-                },
-              }),
-            ]),
+        if (!hasAny) {
+          children.push(h('p', { class: 'bhchat-warn' }, '当前环境没有可用 TTS 引擎，无法朗读。'));
+        } else if (this.engine === 'edge' && !this.hasEdge) {
+          children.push(
             h(
-              'div',
+              'p',
+              { class: 'bhchat-warn' },
+              '当前 BetterHeyboxChat 运行时未提供 Edge TTS 桥接，将自动使用系统 TTS 兜底。',
+            ),
+          );
+        }
+        var rows = [
+          h('div', { class: 'row' }, [
+            h('span', '语音引擎'),
+            h(
+              'select',
               {
-                class: 'row bhchat-row-click',
+                class: 'bhchat-native-input',
+                domProps: { value: this.engine },
                 on: {
-                  click: function () {
-                    self.speakName = !self.speakName;
+                  change: function (e) {
+                    self.engine = e.target.value;
                     self.persist();
                   },
                 },
               },
               [
-                h('span', '朗读发送者昵称'),
-                h('span', { class: { 'bhchat-switch': true, on: !!this.speakName } }, [
-                  h('span', { class: 'bhchat-switch-core' }),
-                ]),
+                h('option', { attrs: { value: 'edge' } }, 'Edge TTS（神经语音 + 系统兜底）'),
+                h('option', { attrs: { value: 'system' } }, '系统 TTS'),
               ],
             ),
           ]),
+        ];
+        if (this.engine === 'edge') {
+          rows.push(
+            h('div', { class: 'row' }, [
+              h('span', 'Edge 音色'),
+              h(
+                'select',
+                {
+                  class: 'bhchat-native-input',
+                  domProps: { value: this.edgeVoice },
+                  on: {
+                    change: function (e) {
+                      self.edgeVoice = e.target.value;
+                      self.persist();
+                    },
+                  },
+                },
+                EDGE_VOICES.map(function (v) {
+                  return h('option', { attrs: { value: v.id } }, v.label);
+                }),
+              ),
+            ]),
+          );
+        }
+        if (this.hasSynth && (this.engine === 'system' || !this.hasEdge)) {
+          var sysOptions = [h('option', { attrs: { value: '' } }, '自动（优先中文语音）')].concat(
+            this.systemVoices.map(function (v) {
+              return h('option', { attrs: { value: v.uri } }, v.label);
+            }),
+          );
+          rows.push(
+            h('div', { class: 'row' }, [
+              h('span', '系统音色'),
+              h(
+                'select',
+                {
+                  class: 'bhchat-native-input',
+                  domProps: { value: this.systemVoice },
+                  on: {
+                    change: function (e) {
+                      self.systemVoice = e.target.value;
+                      self.persist();
+                    },
+                  },
+                },
+                sysOptions,
+              ),
+            ]),
+          );
+        }
+        rows.push(
+          h('div', { class: 'row' }, [
+            h('span', '语速'),
+            h('input', {
+              class: 'bhchat-native-input bhchat-input-compact',
+              attrs: { type: 'number', min: '0.5', max: '2', step: '0.05' },
+              domProps: { value: this.rate },
+              on: {
+                input: this.onRateInput,
+                change: this.onRateCommit,
+                blur: this.onRateCommit,
+              },
+            }),
+          ]),
+          h('div', { class: 'row' }, [
+            h('span', '音量 ' + this.volume + '%'),
+            h('input', {
+              class: 'bhchat-native-range',
+              style: rangeStyle(this.volume, 0, 100),
+              attrs: { type: 'range', min: '0', max: '100' },
+              domProps: { value: String(this.volume) },
+              on: {
+                input: function (e) {
+                  self.volume = Number(e.target.value);
+                  self.persist();
+                },
+              },
+            }),
+          ]),
+          h(
+            'div',
+            {
+              class: 'row bhchat-row-click',
+              on: {
+                click: function () {
+                  self.speakName = !self.speakName;
+                  self.persist();
+                },
+              },
+            },
+            [
+              h('span', '朗读发送者昵称'),
+              h('span', { class: { 'bhchat-switch': true, on: !!this.speakName } }, [
+                h('span', { class: 'bhchat-switch-core' }),
+              ]),
+            ],
+          ),
+        );
+        children.push(
+          h('div', { class: 'bhchat-list' }, rows),
           h('div', { class: 'bhchat-actions' }, [
-            btn('测试朗读', 'primary', this.onTest, !this.hasSynth),
+            btn('测试朗读', 'primary', this.onTest, !hasAny),
             btn('立即停止', 'danger', this.onStop),
           ]),
         );
