@@ -4,6 +4,7 @@
  * 2. 输入/输出设备过多时，左下角设备菜单限制高度并可滚动
  * 3. 官方发评补上服务端新要求的 query `_rnd`（web 同款 HMAC，不改 body）
  * 4. 官方热更新缺陷修复：状态自检修复 + 备份修补/还原外层 app.asar
+ * 5. 后台隐藏后“获焦不显示”（窗口隐身）自检与自动拉起
  *
  * 官方语音包平台收藏会 $emit('Refresh_User_Laughter')，由主界面 handleRefreshUserLaughter
  * 重新拉取 voice_packs。频道 IM 右键收藏只 commit SET_FAVORITE_VOICE_PACK_IDS，
@@ -23,15 +24,21 @@
     audioDeviceList: true,
     commentRnd: true,
     hotfixGuard: true,
+    hiddenWindowFix: true,
   };
 
   var REFRESH_FALLBACK_MS = 3000;
+  var WINDOW_REVEAL_DELAY_MS = 180;
+  var WINDOW_REVEAL_COOLDOWN_MS = 1500;
+  var WINDOW_REVEAL_BURST_RESET_MS = 10000;
+  var WINDOW_REVEAL_MAX_CONSECUTIVE = 3;
 
   var settings = {
     laughterFav: DEFAULTS.laughterFav,
     audioDeviceList: DEFAULTS.audioDeviceList,
     commentRnd: DEFAULTS.commentRnd,
     hotfixGuard: DEFAULTS.hotfixGuard,
+    hiddenWindowFix: DEFAULTS.hiddenWindowFix,
   };
 
   var COMMENT_CREATE_RE = /\/bbs\/app\/comment\/create(?:\?|#|$)/i;
@@ -45,6 +52,18 @@
   var hotfixStatusText = '尚未检测官方热更新状态';
   var hotfixAsarText = '尚未检测';
   var hotfixBusy = false;
+
+  var windowFixBound = false;
+  var windowFixStatus = '等待检测窗口激活状态…';
+  var lastWinHideAt = 0;
+  var lastWinShowAt = 0;
+  var lastWinFocusAt = 0;
+  var focusEventSeq = 0;
+  var lastWinHealAt = 0;
+  var consecutiveWinHeals = 0;
+  var winHealCount = 0;
+  var winRevealTimer = null;
+  var winRevealInFlight = false;
 
   var storeNs = null;
   var hooked = false;
@@ -84,6 +103,7 @@
       audioDeviceList: saved.audioDeviceList !== false,
       commentRnd: saved.commentRnd !== false,
       hotfixGuard: saved.hotfixGuard !== false,
+      hiddenWindowFix: saved.hiddenWindowFix !== false,
     };
     return settings;
   }
@@ -96,6 +116,7 @@
         audioDeviceList: DEFAULTS.audioDeviceList,
         commentRnd: DEFAULTS.commentRnd,
         hotfixGuard: DEFAULTS.hotfixGuard,
+        hiddenWindowFix: DEFAULTS.hiddenWindowFix,
       };
       return Promise.resolve(settings);
     }
@@ -127,6 +148,7 @@
       audioDeviceList: !!settings.audioDeviceList,
       commentRnd: !!settings.commentRnd,
       hotfixGuard: !!settings.hotfixGuard,
+      hiddenWindowFix: !!settings.hiddenWindowFix,
     });
   }
 
@@ -764,6 +786,166 @@
     });
   }
 
+  function formatClock(ts) {
+    try {
+      var d = new Date(ts);
+      var hh = String(d.getHours()).padStart(2, '0');
+      var mm = String(d.getMinutes()).padStart(2, '0');
+      var ss = String(d.getSeconds()).padStart(2, '0');
+      return hh + ':' + mm + ':' + ss;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function readNativeWindowState() {
+    try {
+      var perf = window.BHChat && window.BHChat.perf;
+      if (perf && typeof perf.getWindowState === 'function') {
+        return Promise.resolve(perf.getWindowState()).catch(function () { return null; });
+      }
+      var pPerf = window.bhchatPreload && window.bhchatPreload.perf;
+      if (pPerf && typeof pPerf.windowState === 'function') {
+        return Promise.resolve(pPerf.windowState()).catch(function () { return null; });
+      }
+    } catch (err) {}
+    return Promise.resolve(null);
+  }
+
+  function hasWindowRevealSupport() {
+    var hasState =
+      !!(window.BHChat && window.BHChat.perf && typeof window.BHChat.perf.getWindowState === 'function') ||
+      !!(window.bhchatPreload && window.bhchatPreload.perf && typeof window.bhchatPreload.perf.windowState === 'function');
+    var hasFocus = !!(window.electronAPI && typeof window.electronAPI.focusWindow === 'function');
+    return hasState && hasFocus;
+  }
+
+  function cancelPendingRevealCheck() {
+    if (winRevealTimer) {
+      clearTimeout(winRevealTimer);
+      winRevealTimer = null;
+    }
+  }
+
+  function verifyAndRevealHiddenWindow(seq, opts) {
+    opts = opts || {};
+    var forceCheck = !!opts.force;
+    if (!forceCheck && !settings.hiddenWindowFix) return Promise.resolve({ healed: false, reason: 'disabled' });
+    if (!forceCheck && (seq !== focusEventSeq || lastWinHideAt >= lastWinFocusAt || lastWinShowAt >= lastWinFocusAt)) {
+      return Promise.resolve({ healed: false, reason: 'superseded' });
+    }
+    var now = Date.now();
+    if (!forceCheck && lastWinHealAt && now - lastWinHealAt < WINDOW_REVEAL_COOLDOWN_MS) {
+      return Promise.resolve({ healed: false, reason: 'cooldown' });
+    }
+    if (lastWinHealAt && now - lastWinHealAt >= WINDOW_REVEAL_BURST_RESET_MS) {
+      consecutiveWinHeals = 0;
+    }
+    if (!forceCheck && consecutiveWinHeals >= WINDOW_REVEAL_MAX_CONSECUTIVE) {
+      return Promise.resolve({ healed: false, reason: 'burst-limit' });
+    }
+    if (!hasWindowRevealSupport()) {
+      windowFixStatus = '当前环境缺少窗口状态或聚焦接口，隐身修复不可用';
+      return Promise.resolve({ healed: false, reason: 'unsupported' });
+    }
+    if (winRevealInFlight) return Promise.resolve({ healed: false, reason: 'in-flight' });
+
+    winRevealInFlight = true;
+    return readNativeWindowState()
+      .then(function (st) {
+        if (!forceCheck && (!settings.hiddenWindowFix || seq !== focusEventSeq || lastWinHideAt >= lastWinFocusAt || lastWinShowAt >= lastWinFocusAt)) {
+          return { healed: false, reason: 'superseded' };
+        }
+        if (!st || !st.ok) {
+          if (forceCheck) windowFixStatus = '读取主窗口原生状态失败';
+          return { healed: false, reason: 'no-state' };
+        }
+        if (st.visible) {
+          consecutiveWinHeals = 0;
+          if (forceCheck) {
+            windowFixStatus =
+              '主窗口当前显示正常' +
+              (winHealCount > 0 ? '（累计已自动拉起 ' + winHealCount + ' 次）' : '');
+          }
+          return { healed: false, reason: 'already-visible' };
+        }
+        if (st.minimized) {
+          if (forceCheck) windowFixStatus = '主窗口当前处于任务栏最小化状态';
+          return { healed: false, reason: 'minimized' };
+        }
+        var ts = Date.now();
+        if (!forceCheck && lastWinHealAt && ts - lastWinHealAt < WINDOW_REVEAL_COOLDOWN_MS) {
+          return { healed: false, reason: 'cooldown' };
+        }
+        if (!forceCheck && consecutiveWinHeals >= WINDOW_REVEAL_MAX_CONSECUTIVE) {
+          return { healed: false, reason: 'burst-limit' };
+        }
+
+        lastWinHealAt = ts;
+        consecutiveWinHeals += 1;
+        winHealCount += 1;
+        try {
+          window.electronAPI.focusWindow();
+        } catch (err) {
+          windowFixStatus = '拉起隐身窗口失败：' + ((err && err.message) || err);
+          return { healed: false, reason: 'focus-error' };
+        }
+        windowFixStatus = '已自动拉起 ' + winHealCount + ' 次隐身窗口（最近：' + formatClock(ts) + '）';
+        console.warn('[BetterHeyboxChat][misc-fix] detected focused-but-hidden mainWindow, triggered focusWindow()');
+        return { healed: true, count: winHealCount };
+      })
+      .finally(function () {
+        winRevealInFlight = false;
+      });
+  }
+
+  function scheduleRevealCheck(seq) {
+    if (!settings.hiddenWindowFix || winRevealInFlight) return;
+    if (lastWinHealAt && Date.now() - lastWinHealAt < WINDOW_REVEAL_COOLDOWN_MS) return;
+    cancelPendingRevealCheck();
+    winRevealTimer = setTimeout(function () {
+      winRevealTimer = null;
+      verifyAndRevealHiddenWindow(seq);
+    }, WINDOW_REVEAL_DELAY_MS);
+  }
+
+  function onFocusSignal() {
+    if (!settings.hiddenWindowFix) return;
+    lastWinFocusAt = Date.now();
+    focusEventSeq += 1;
+    scheduleRevealCheck(focusEventSeq);
+  }
+
+  function installHiddenWindowFix() {
+    if (!hasWindowRevealSupport()) {
+      windowFixStatus = '当前环境缺少窗口状态或聚焦接口，隐身修复暂不可用';
+      return false;
+    }
+    if (windowFixBound) return true;
+    windowFixBound = true;
+
+    if (window.electronAPI && typeof window.electronAPI.onMainWindowState === 'function') {
+      window.electronAPI.onMainWindowState(function (_event, state) {
+        if (state === 'hide' || state === 'hidden' || state === 'minimize') {
+          lastWinHideAt = Date.now();
+          cancelPendingRevealCheck();
+        } else if (state === 'show' || state === 'restore') {
+          lastWinShowAt = Date.now();
+          consecutiveWinHeals = 0;
+          cancelPendingRevealCheck();
+        } else if (state === 'focus') {
+          onFocusSignal();
+        }
+      });
+    }
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', onFocusSignal);
+    }
+    windowFixStatus = '已开启监听：后台唤醒只获焦未显示时将自动拉起';
+    return true;
+  }
+
   function registerApi() {
     if (!window.BHChat) return;
     window.BHChat.laughterFav = laughterApi();
@@ -774,6 +956,7 @@
           audioDeviceList: !!settings.audioDeviceList,
           commentRnd: !!settings.commentRnd,
           hotfixGuard: !!settings.hotfixGuard,
+          hiddenWindowFix: !!settings.hiddenWindowFix,
         };
       },
       getStatus: function () {
@@ -788,6 +971,16 @@
           statusText: hotfixStatusText,
           diagnosis: hotfixDiag,
         };
+      },
+      getWindowFixStatus: function () {
+        return {
+          enabled: !!settings.hiddenWindowFix,
+          healCount: winHealCount,
+          statusText: windowFixStatus,
+        };
+      },
+      checkHiddenWindow: function () {
+        return verifyAndRevealHiddenWindow(focusEventSeq, { force: true });
       },
       diagnoseHotfix: function () {
         return runHotfixDiagnosis();
@@ -842,10 +1035,12 @@
           audioDeviceList: settings.audioDeviceList,
           commentRnd: settings.commentRnd,
           hotfixGuard: settings.hotfixGuard,
+          hiddenWindowFix: settings.hiddenWindowFix,
           status: lastStatus,
           commentStatus: lastCommentStatus,
           hotfixAsar: hotfixAsarText,
           hotfixStatus: hotfixStatusText,
+          windowFixStatus: windowFixStatus,
           canPatchAsar: !!(hotfixDiag && hotfixDiag.asar && !hotfixDiag.asar.patched && hotfixDiag.asar.canPatch),
           hasAsarBackup: !!(hotfixDiag && hotfixDiag.asar && hotfixDiag.asar.hasBackup),
           confirmAction: '',
@@ -859,6 +1054,7 @@
           self.commentStatus = lastCommentStatus;
           self.hotfixAsar = hotfixAsarText;
           self.hotfixStatus = hotfixStatusText;
+          self.windowFixStatus = windowFixStatus;
         }, 800);
       },
       beforeDestroy: function () {
@@ -871,8 +1067,10 @@
           this.audioDeviceList = settings.audioDeviceList;
           this.commentRnd = settings.commentRnd;
           this.hotfixGuard = settings.hotfixGuard;
+          this.hiddenWindowFix = settings.hiddenWindowFix;
           this.status = lastStatus;
           this.commentStatus = lastCommentStatus;
+          this.windowFixStatus = windowFixStatus;
           this.refreshHotfixFlags();
         },
         refreshHotfixFlags: function () {
@@ -896,6 +1094,8 @@
           settings.audioDeviceList = !!this.audioDeviceList;
           settings.commentRnd = !!this.commentRnd;
           settings.hotfixGuard = !!this.hotfixGuard;
+          settings.hiddenWindowFix = !!this.hiddenWindowFix;
+          if (!settings.hiddenWindowFix) cancelPendingRevealCheck();
           applyAudioListFix();
           saveSettings();
         },
@@ -918,6 +1118,22 @@
             runHotfixDiagnosis();
             this.refreshHotfixFlags();
           }
+        },
+        onToggleHiddenWindowFix: function () {
+          this.hiddenWindowFix = !this.hiddenWindowFix;
+          this.persist();
+          if (this.hiddenWindowFix) {
+            installHiddenWindowFix();
+          } else {
+            windowFixStatus = '已关闭后台隐身窗口自愈';
+          }
+          this.windowFixStatus = windowFixStatus;
+        },
+        onCheckHiddenWindow: function () {
+          var self = this;
+          verifyAndRevealHiddenWindow(focusEventSeq, { force: true }).then(function () {
+            self.windowFixStatus = windowFixStatus;
+          });
         },
         onRefresh: function () {
           refreshLists('manual', { force: true });
@@ -1003,6 +1219,19 @@
           h('p', { class: 'bhchat-hint' }, this.hotfixAsar),
           h('p', { class: 'bhchat-hint' }, this.hotfixStatus),
           h('div', { class: 'bhchat-actions' }, hotfixButtons),
+          h('div', { class: 'cell-title' }, '后台唤醒显示修复'),
+          h('div', { class: 'bhchat-list' }, [
+            toggleRow(h, '窗口获焦但仍处于隐身时自动拉起显示', this.hiddenWindowFix, this.onToggleHiddenWindowFix),
+          ]),
+          h(
+            'p',
+            { class: 'bhchat-hint' },
+            '防止长时间挂在后台后，点击拉起时窗口只获焦却未触发显示。',
+          ),
+          h('p', { class: 'bhchat-hint' }, this.windowFixStatus),
+          h('div', { class: 'bhchat-actions' }, [
+            actionBtn(h, '检测窗口状态', 'secondary', this.onCheckHiddenWindow),
+          ]),
         ]);
       },
     };
@@ -1021,6 +1250,7 @@
     loadSettings().then(function () {
       applyAudioListFix();
       if (settings.hotfixGuard) runHotfixDiagnosis();
+      installHiddenWindowFix();
       registerApi();
       registerPanel();
       startHook();

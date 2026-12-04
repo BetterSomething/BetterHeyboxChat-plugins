@@ -1,10 +1,10 @@
 {
   "id": "misc-fix",
   "name": "杂项修复",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "AwCat",
   "repository": "https://github.com/BetterSomething/BetterHeyboxChat-plugins",
-  "desc": "语音包收藏刷新；设备菜单滚动；发评签名补全；官方热更新缺陷修复与状态自愈",
+  "desc": "语音包收藏刷新；设备菜单滚动；发评签名补全；官方热更新与后台隐身窗口自愈",
   "minClientVersion": "1.56.0",
   "enabled": true,
   "entry": "index.js",

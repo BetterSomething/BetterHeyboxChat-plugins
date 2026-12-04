@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this, function () {
   'use strict';
 
-  var VERSION = '2.0.2';
+  var VERSION = '2.0.3';
   var DEVICE_CACHE_TTL_MS = 60 * 1000;
   var WRITE_COALESCE_MS = 150;
   var LIGHT_RECLAIM_COOLDOWN_MS = 60 * 1000;
@@ -21,6 +21,7 @@
   var VOLUME_DEADBAND_DELTA = 2;
   var VOLUME_DEADBAND_MS = 120;
   var BG_CHECK_INTERVAL_MS = 60 * 1000;
+  var BLUR_CHECK_DELAY_MS = 350;
   var IMG_MUTATION_DEBOUNCE_MS = 500;
 
   var LIMITS_BY_MODE = {
@@ -1620,13 +1621,48 @@
     };
   }
 
+  var winStateRegistry = [];
+
+  function subscribeMainWindowState(electronApi, cb) {
+    if (!electronApi || typeof electronApi.onMainWindowState !== 'function' || typeof cb !== 'function') {
+      return function () {};
+    }
+    var entry = null;
+    for (var i = 0; i < winStateRegistry.length; i += 1) {
+      if (winStateRegistry[i].api === electronApi) {
+        entry = winStateRegistry[i];
+        break;
+      }
+    }
+    if (!entry) {
+      entry = { api: electronApi, subs: [] };
+      winStateRegistry.push(entry);
+      electronApi.onMainWindowState(function (_event, state) {
+        var list = entry.subs.slice();
+        for (var j = 0; j < list.length; j += 1) {
+          try {
+            list[j](state);
+          } catch (err) {}
+        }
+      });
+    }
+    entry.subs.push(cb);
+    return function () {
+      var idx = entry.subs.indexOf(cb);
+      if (idx !== -1) entry.subs.splice(idx, 1);
+    };
+  }
+
   function createScheduler(opts) {
     opts = opts || {};
     var win = opts.win || (typeof window !== 'undefined' ? window : null);
     var doc = opts.document || (win && win.document) || null;
+    var electronApi = opts.electronAPI || (win && win.electronAPI) || null;
     var nowFn = opts.nowFn || Date.now;
     var setIntervalFn = opts.setIntervalFn || setInterval;
     var clearIntervalFn = opts.clearIntervalFn || clearInterval;
+    var setTimeoutFn = opts.setTimeoutFn || setTimeout;
+    var clearTimeoutFn = opts.clearTimeoutFn || clearTimeout;
 
     var settings = normalizeSettings(opts.settings);
     var installed = false;
@@ -1634,7 +1670,9 @@
     var lastActivityTouchAt = 0;
     var lastLightReclaimAt = 0;
     var lastTrimAt = 0;
+    var lastIsBg = Boolean(doc && doc.hidden);
     var bgInterval = null;
+    var blurCheckTimer = null;
     var listenerCleanups = [];
     var registeredEvents = [];
     var stats = { bgTrims: 0, bgLightReclaims: 0 };
@@ -1652,6 +1690,22 @@
 
     function isTrayHidden(winState) {
       return Boolean(winState && (winState.hidden === true || winState.visible === false));
+    }
+
+    function clearBlurCheck() {
+      if (!blurCheckTimer) return;
+      clearTimeoutFn(blurCheckTimer);
+      blurCheckTimer = null;
+    }
+
+    function scheduleBlurCheck(delayMs) {
+      clearBlurCheck();
+      blurCheckTimer = setTimeoutFn(function () {
+        blurCheckTimer = null;
+        if (installed) {
+          runBackgroundCycle().catch(function () {});
+        }
+      }, delayMs);
     }
 
     function evaluateBgTrim(winState) {
@@ -1694,12 +1748,16 @@
       return Promise.resolve(getWinState()).then(function (winState) {
         var docHidden = Boolean(doc && doc.hidden);
         var isBg = Boolean(docHidden || isTrayHidden(winState) || (winState && winState.minimized));
+        lastIsBg = isBg;
         if (typeof opts.onBackgroundChange === 'function') {
           opts.onBackgroundChange(isBg);
         }
         if (!isBg) {
           stopBgLoop();
           return { skipped: 'foreground' };
+        }
+        if (installed) {
+          startBgLoop();
         }
         var now = nowFn();
         var tasks = [];
@@ -1741,6 +1799,21 @@
             });
           })(events[i]);
         }
+
+        var onFocus = function () {
+          clearBlurCheck();
+          recordActivity();
+          runBackgroundCycle().catch(function () {});
+        };
+        var onBlur = function () {
+          scheduleBlurCheck(BLUR_CHECK_DELAY_MS);
+        };
+        win.addEventListener('focus', onFocus);
+        win.addEventListener('blur', onBlur);
+        listenerCleanups.push(function () {
+          win.removeEventListener('focus', onFocus);
+          win.removeEventListener('blur', onBlur);
+        });
       }
 
       if (doc && typeof doc.addEventListener === 'function') {
@@ -1750,10 +1823,7 @@
             runBackgroundCycle().catch(function () {});
           } else {
             recordActivity();
-            stopBgLoop();
-            if (typeof opts.onBackgroundChange === 'function') {
-              opts.onBackgroundChange(false);
-            }
+            runBackgroundCycle().catch(function () {});
           }
         };
         doc.addEventListener('visibilitychange', onVis);
@@ -1762,14 +1832,34 @@
         });
       }
 
+      if (electronApi && typeof electronApi.onMainWindowState === 'function') {
+        var unsubWinState = subscribeMainWindowState(electronApi, function (state) {
+          if (!installed) return;
+          if (state === 'hide' || state === 'hidden' || state === 'minimize') {
+            clearBlurCheck();
+            startBgLoop();
+            runBackgroundCycle().catch(function () {});
+          } else if (state === 'show' || state === 'restore' || state === 'focus') {
+            clearBlurCheck();
+            recordActivity();
+            runBackgroundCycle().catch(function () {});
+          } else if (state === 'blur') {
+            scheduleBlurCheck(BLUR_CHECK_DELAY_MS);
+          }
+        });
+        listenerCleanups.push(unsubWinState);
+      }
+
+      installed = true;
       if (doc && doc.hidden) {
         startBgLoop();
       }
-      installed = true;
+      runBackgroundCycle().catch(function () {});
       return true;
     }
 
     function uninstall() {
+      clearBlurCheck();
       stopBgLoop();
       while (listenerCleanups.length) {
         var fn = listenerCleanups.pop();
@@ -1777,6 +1867,7 @@
           fn();
         } catch (err) {}
       }
+      lastIsBg = false;
       installed = false;
     }
 
@@ -1791,7 +1882,11 @@
         return registeredEvents.slice();
       },
       getStats: function () {
-        return Object.assign({}, stats, { installed: installed, bgLoopRunning: Boolean(bgInterval) });
+        return Object.assign({}, stats, {
+          installed: installed,
+          bgLoopRunning: Boolean(bgInterval),
+          isBg: lastIsBg,
+        });
       },
     };
   }
@@ -1810,6 +1905,11 @@
         settings: settings,
         onBackgroundChange: function (isBg) {
           renderOptimizer.setBackground(isBg);
+          if (typeof opts.onBackgroundChange === 'function') {
+            try {
+              opts.onBackgroundChange(isBg);
+            } catch (err) {}
+          }
         },
         onLightReclaim: function () {
           var list = [cachePatcher.pruneNow()];

@@ -1,5 +1,5 @@
 /**
- * BetterHeyboxChat 插件：性能优化 (perf-tune v2.0.2)
+ * BetterHeyboxChat 插件：性能优化 (perf-tune v2.0.3)
  * 专注真实体验优化：进房加速、缓存清理、减少设置频繁写盘、后台省电与省内存。
  */
 (function () {
@@ -74,6 +74,7 @@
   var foregroundPollTimer = null;
   var visCleanup = null;
   var enabledListenerBound = false;
+  var isBackground = false;
 
   var memCurrentMb = 0;
   var memMaxMb = 0;
@@ -347,12 +348,16 @@
     }
   }
 
+  function isInBackground() {
+    return Boolean(isBackground || (typeof document !== 'undefined' && document.hidden));
+  }
+
   function pollForegroundTick(includeFullDiagnostics) {
     var wantPanelData = Boolean(includeFullDiagnostics || uiSubscribers.length > 0);
     if (wantPanelData && controller) {
       uiState.diagnostics = controller.getDiagnostics();
     }
-    if (typeof document !== 'undefined' && document.hidden) {
+    if (isInBackground()) {
       if (wantPanelData) notifyUI();
       return Promise.resolve();
     }
@@ -393,9 +398,9 @@
 
   function startForegroundPolling() {
     if (foregroundPollTimer) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if (isInBackground()) return;
     foregroundPollTimer = setInterval(function () {
-      if (typeof document !== 'undefined' && document.hidden) {
+      if (isInBackground()) {
         stopForegroundPolling();
         return;
       }
@@ -753,6 +758,7 @@
         controller = Engine.createController({
           win: window,
           document: typeof document !== 'undefined' ? document : null,
+          electronAPI: window.electronAPI || null,
           settings: uiState.settings,
           loadMeta: function () {
             return cachedVoiceMeta;
@@ -767,6 +773,17 @@
           getWindowState: function () {
             if (typeof perfApi.getWindowState === 'function') return perfApi.getWindowState();
             return null;
+          },
+          onBackgroundChange: function (bg) {
+            var next = Boolean(bg);
+            if (next === isBackground) return;
+            isBackground = next;
+            if (isBackground) {
+              stopForegroundPolling();
+            } else if (running) {
+              pollForegroundTick(true);
+              startForegroundPolling();
+            }
           },
           onLightReclaim: function () {
             if (typeof perfApi.lightReclaim === 'function') return perfApi.lightReclaim();
@@ -802,8 +819,9 @@
         if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
           var onVisChange = function () {
             if (document.hidden) {
+              isBackground = true;
               stopForegroundPolling();
-            } else {
+            } else if (!isBackground) {
               pollForegroundTick(true);
               startForegroundPolling();
             }
@@ -814,6 +832,7 @@
           };
         }
 
+        isBackground = Boolean(typeof document !== 'undefined' && document.hidden);
         syncBadgeVisibility();
         startForegroundPolling();
         pollForegroundTick(true);
@@ -832,6 +851,7 @@
     starting = false;
     hydrated = false;
     hydratePromise = null;
+    isBackground = false;
     if (!running) {
       removeMemBadge();
       removePanelStyle();

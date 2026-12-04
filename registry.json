@@ -20,9 +20,9 @@
     {
       "id": "misc-fix",
       "name": "杂项修复",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "author": "AwCat",
-      "desc": "语音包收藏刷新；设备菜单滚动；发评签名补全；官方热更新缺陷修复与状态自愈",
+      "desc": "语音包收藏刷新；设备菜单滚动；发评签名补全；官方热更新与后台隐身窗口自愈",
       "minClientVersion": "1.56.0"
     },
     {
@@ -76,7 +76,7 @@
     {
       "id": "perf-tune",
       "name": "性能优化",
-      "version": "2.0.2",
+      "version": "2.0.3",
       "author": "AwCat",
       "desc": "加快进语音房速度、降低软件卡顿，并在后台自动省内存",
       "minClientVersion": "1.56.0"

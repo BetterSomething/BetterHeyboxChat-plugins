@@ -1,7 +1,7 @@
 {
   "id": "perf-tune",
   "name": "性能优化",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "author": "AwCat",
   "repository": "https://github.com/BetterSomething/BetterHeyboxChat-plugins",
   "desc": "加快进语音房速度、降低软件卡顿，并在后台自动省内存",

@@ -186,7 +186,7 @@ async function testNormalizeSettingsAndMetadata() {
   const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
   const regEntry = registry.plugins.find((p) => p.id === 'perf-tune');
   assert.ok(regEntry, 'registry.json 应包含 perf-tune');
-  assert.equal(manifest.version, '2.0.2');
+  assert.equal(manifest.version, '2.0.3');
   assert.equal(regEntry.version, manifest.version);
   assert.equal(regEntry.desc, manifest.desc);
 
@@ -365,6 +365,99 @@ async function testSchedulerSupportsVisibleFalse() {
   const fg = await sched.evaluateBgTrim({ visible: true, minimized: false, ok: true });
   assert.equal(fg.trimmed, false);
   assert.equal(fg.reason, 'foreground-visible');
+}
+
+async function testSchedulerHiddenFalseTrayAndBlurDetection() {
+  const doc = createFakeDom('complete');
+  doc.hidden = false;
+  const win = createFakeWin(doc);
+  const timers = makeFakeTimers();
+  let winState = { visible: true, minimized: false, focused: true, ok: true };
+  let winStateCb = null;
+  const electronAPI = {
+    onMainWindowState(cb) {
+      winStateCb = cb;
+    },
+  };
+  let trims = 0;
+  let lightReclaims = 0;
+  const bgEvents = [];
+
+  const ctrl = Engine.createController({
+    win,
+    document: doc,
+    electronAPI,
+    settings: { mode: 'C', bgTrim: true, renderOpt: true, voiceBoost: false, cacheGuard: false, writeCoalesce: false },
+    nowFn: timers.nowFn,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    setIntervalFn: timers.setIntervalFn,
+    clearIntervalFn: timers.clearIntervalFn,
+    getWindowState: () => Object.assign({}, winState),
+    onBackgroundChange: (bg) => bgEvents.push(bg),
+    onLightReclaim: () => { lightReclaims += 1; return { ok: true }; },
+    onTrimWorkingSet: () => { trims += 1; return { ok: true }; },
+  });
+
+  ctrl.start();
+  await Promise.resolve();
+  assert.equal(ctrl.scheduler.getStats().bgLoopRunning, false, '前台时不应开启后台循环');
+
+  // 1) 模拟 hide 到托盘，但 Electron/Chromium 保持 document.hidden === false
+  winState = { visible: false, minimized: false, focused: false, ok: true };
+  winStateCb({}, 'hide');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ctrl.scheduler.getStats().bgLoopRunning, true, '收到 hide 且 visible:false 时即使 document.hidden=false 也应开启后台循环');
+  assert.equal(doc.documentElement.classList.contains('bhchat-perf-bg'), true, '应给 html 加上 bhchat-perf-bg');
+  assert.equal(bgEvents[bgEvents.length - 1], true);
+  assert.equal(lightReclaims, 1);
+  assert.equal(trims, 0, 'C 档刚隐藏未满 2 分钟不应立即 trim');
+
+  // 2) 模拟隐身获焦（focus 事件到达但 visible 仍为 false）：不应误退出后台模式
+  winState = { visible: false, minimized: false, focused: true, ok: true };
+  winStateCb({}, 'focus');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ctrl.scheduler.getStats().bgLoopRunning, true, 'visible 仍为 false 时 focus 不应停掉后台循环');
+
+  // 3) 推进 2 分钟后模拟周期 tick：应触发 trimWorkingSet
+  timers.advance(2 * 60 * 1000 + 1000);
+  await ctrl.scheduler.tickNow();
+  assert.equal(trims, 1, 'C 档后台满 2 分钟后即使 document.hidden=false 也应执行 trimWorkingSet');
+
+  // 4) 模拟恢复显示（show）
+  winState = { visible: true, minimized: false, focused: true, ok: true };
+  winStateCb({}, 'show');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ctrl.scheduler.getStats().bgLoopRunning, false, 'show 后应停止后台循环');
+  assert.equal(doc.documentElement.classList.contains('bhchat-perf-bg'), false, 'show 后应移除 bhchat-perf-bg');
+  assert.equal(bgEvents[bgEvents.length - 1], false);
+
+  // 5) 模拟无 onMainWindowState 时通过 blur 延迟探测最小化
+  const win2 = createFakeWin(doc);
+  const timers2 = makeFakeTimers();
+  let state2 = { visible: true, minimized: false, focused: true, ok: true };
+  const sched2 = Engine.createScheduler({
+    win: win2,
+    document: doc,
+    settings: { mode: 'B', bgTrim: true },
+    nowFn: timers2.nowFn,
+    setTimeoutFn: timers2.setTimeoutFn,
+    clearTimeoutFn: timers2.clearTimeoutFn,
+    setIntervalFn: timers2.setIntervalFn,
+    clearIntervalFn: timers2.clearIntervalFn,
+    getWindowState: () => Object.assign({}, state2),
+  });
+  sched2.install();
+  await Promise.resolve();
+  state2 = { visible: true, minimized: true, focused: false, ok: true };
+  win2.emit('blur');
+  await timers2.flushDelay(400);
+  assert.equal(sched2.getStats().bgLoopRunning, true, 'blur 后延迟探测到 minimized:true 也应进入后台循环');
+  sched2.uninstall();
+  ctrl.stop();
 }
 
 async function testIndexAsyncStorageHydrationAndBadge() {
@@ -775,6 +868,7 @@ const tests = [
   ['voice-cache-and-two-stage-prewarm', testVoiceDeviceCacheAndTwoStagePrewarm],
   ['device-change-164-native-and-legacy', testDeviceChange164NativeSyncAndLegacyFallback],
   ['scheduler-visible-false', testSchedulerSupportsVisibleFalse],
+  ['scheduler-hidden-false-tray-and-blur', testSchedulerHiddenFalseTrayAndBlurDetection],
   ['index-async-storage-and-badge', testIndexAsyncStorageHydrationAndBadge],
   ['cache-write-and-render-opt', testCacheWriteCoalesceAndRenderOpt],
 ];
