@@ -37,3 +37,7 @@ BHC 从本仓拉取 `registry.json`，用户点安装后再下载对应插件文
 ```
 https://raw.githubusercontent.com/BetterSomething/BetterHeyboxChat-plugins/main/registry.json
 ```
+
+## 开源协议
+
+本仓库基于 [MIT License](LICENSE) 开源；除非插件目录内另有独立声明，否则投稿至本仓库的插件均按 MIT 协议分发。
