@@ -1,0 +1,40 @@
+name: Sync plugins to OpenList
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_sync:
+        description: Force full sync of all registry plugins
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync registry and plugins to OpenList
+        env:
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_URL: ${{ vars.OPENLIST_URL }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.full_sync }}" == "true" ]]; then
+            node scripts/sync-openlist.mjs --full
+          else
+            node scripts/sync-openlist.mjs
+          fi
