@@ -1,5 +1,5 @@
 /**
- * BetterHeyboxChat 插件：性能优化 (perf-tune v2.0.3)
+ * BetterHeyboxChat 插件：性能优化 (perf-tune v2.0.5)
  * 专注真实体验优化：进房加速、缓存清理、减少设置频繁写盘、后台省电与省内存。
  */
 (function () {
@@ -59,6 +59,11 @@
       title: '右下角显示资源占用',
       desc: '在窗口右下角显示当前、最高、最低内存占用和 CPU 占用',
     },
+    {
+      key: 'replacePriorityWorkers',
+      title: '精简官方后台优先级检测（省约 170MB 内存）',
+      desc: '拦截官方常驻轮询脚本，改为在软件启动和开始屏幕共享时按需设置一次（调整后需重启生效）',
+    },
   ];
 
   var controller = null;
@@ -79,6 +84,10 @@
   var memCurrentMb = 0;
   var memMaxMb = 0;
   var memMinMb = 0;
+  var lastBadgeDisplay = null;
+  var lastBadgeBottom = null;
+  var lastBadgeText = null;
+  var lastBadgeTitle = null;
 
   var uiState = {
     tick: 0,
@@ -92,6 +101,7 @@
       renderOpt: true,
       bgTrim: true,
       showBadge: true,
+      replacePriorityWorkers: true,
     },
     memory: {
       ok: false,
@@ -103,6 +113,7 @@
     runtime: {
       needsRestart: false,
       lastTrim: null,
+      priorityReplacement: null,
     },
     diagnostics: null,
   };
@@ -290,7 +301,15 @@
     return el;
   }
 
+  function resetBadgeCache() {
+    lastBadgeDisplay = null;
+    lastBadgeBottom = null;
+    lastBadgeText = null;
+    lastBadgeTitle = null;
+  }
+
   function removeMemBadge() {
+    resetBadgeCache();
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
     var el = document.getElementById(MEM_BADGE_ID);
     if (el && el.parentNode) {
@@ -308,15 +327,17 @@
     var el = ensureMemBadge();
     if (!el) return;
     if (!memCurrentMb) {
-      el.style.display = 'none';
+      if (lastBadgeDisplay !== 'none') {
+        el.style.display = 'none';
+        lastBadgeDisplay = 'none';
+      }
       return;
     }
     var cpu = Number(uiState.memory && uiState.memory.cpuPercent);
     var cpuPart = isFinite(cpu) ? ' · ' + cpu + '%' : '';
-    el.style.display = '';
-    el.style.bottom = indicatorShowing() ? '20px' : '5px';
-    el.textContent = memCurrentMb + 'MB 高' + memMaxMb + ' 低' + memMinMb + cpuPart;
-    el.title =
+    var nextBottom = indicatorShowing() ? '20px' : '5px';
+    var nextText = memCurrentMb + 'MB 高' + memMaxMb + ' 低' + memMinMb + cpuPart;
+    var nextTitle =
       '当前 ' +
       memCurrentMb +
       'MB · 本次最高 ' +
@@ -325,6 +346,22 @@
       memMinMb +
       'MB' +
       (isFinite(cpu) ? ' · CPU ' + cpu + '%' : '');
+    if (lastBadgeDisplay !== '') {
+      el.style.display = '';
+      lastBadgeDisplay = '';
+    }
+    if (lastBadgeBottom !== nextBottom) {
+      el.style.bottom = nextBottom;
+      lastBadgeBottom = nextBottom;
+    }
+    if (lastBadgeText !== nextText) {
+      el.textContent = nextText;
+      lastBadgeText = nextText;
+    }
+    if (lastBadgeTitle !== nextTitle) {
+      el.title = nextTitle;
+      lastBadgeTitle = nextTitle;
+    }
   }
 
   function updateMemoryStats(mem) {
@@ -343,8 +380,12 @@
     if (running && uiState.settings.showBadge !== false) {
       ensureMemBadge();
       applyMemBadge();
+      startForegroundPolling();
     } else {
       removeMemBadge();
+      if (uiSubscribers.length === 0) {
+        stopForegroundPolling();
+      }
     }
   }
 
@@ -386,6 +427,7 @@
         uiState.runtime = Object.assign({}, uiState.runtime, {
           needsRestart: Boolean(st.needsRestart),
           lastTrim: st.lastTrim || null,
+          priorityReplacement: st.priorityReplacement || null,
         });
       }
       if (wantPanelData) notifyUI();
@@ -399,8 +441,9 @@
   function startForegroundPolling() {
     if (foregroundPollTimer) return;
     if (isInBackground()) return;
+    if (uiState.settings.showBadge === false && uiSubscribers.length === 0) return;
     foregroundPollTimer = setInterval(function () {
-      if (isInBackground()) {
+      if (isInBackground() || (uiState.settings.showBadge === false && uiSubscribers.length === 0)) {
         stopForegroundPolling();
         return;
       }
@@ -428,6 +471,7 @@
       renderOpt: src.renderOpt !== false,
       bgTrim: src.bgTrim !== false,
       showBadge: src.showBadge !== false,
+      replacePriorityWorkers: src.replacePriorityWorkers !== false,
     };
   }
 
@@ -443,10 +487,20 @@
       uiState.diagnostics = controller.getDiagnostics();
     }
     syncBadgeVisibility();
-    if (partial && Object.prototype.hasOwnProperty.call(partial, 'mode')) {
+    if (
+      partial &&
+      (Object.prototype.hasOwnProperty.call(partial, 'mode') ||
+        Object.prototype.hasOwnProperty.call(partial, 'replacePriorityWorkers'))
+    ) {
       var perfApi = window.BHChat && window.BHChat.perf;
       if (perfApi && typeof perfApi.setConfig === 'function') {
-        Promise.resolve(perfApi.setConfig({ enabled: true, mode: uiState.settings.mode }))
+        Promise.resolve(
+          perfApi.setConfig({
+            enabled: true,
+            mode: uiState.settings.mode,
+            replacePriorityWorkers: uiState.settings.replacePriorityWorkers,
+          }),
+        )
           .then(function () {
             return refreshDiagnostics();
           })
@@ -598,6 +652,21 @@
                     ? ' | 上次省内存耗时 ' + (lastTrim.durationMs || 0) + 'ms'
                     : ''),
               ),
+              uiState.runtime &&
+              uiState.runtime.priorityReplacement &&
+              uiState.runtime.priorityReplacement.active
+                ? h(
+                    'div',
+                    { class: 'bhchat-perf-muted', style: 'margin-top:4px' },
+                    '后台优先级精简：已接管（已按需优化 ' +
+                      String(uiState.runtime.priorityReplacement.gpuPidsApplied || 0) +
+                      ' 个进程' +
+                      (uiState.runtime.priorityReplacement.captureThreadsBoosted > 0
+                        ? '，采集线程提优 ' + String(uiState.runtime.priorityReplacement.captureThreadsBoosted) + ' 次'
+                        : '') +
+                      '）',
+                  )
+                : null,
               uiState.actionHint
                 ? h('div', { class: 'bhchat-perf-muted', style: 'margin-top:4px' }, uiState.actionHint)
                 : null,
@@ -622,7 +691,7 @@
             children.push(
               h('div', { class: 'bhchat-perf-warn' }, [
                 h('div', { class: 'bhchat-perf-row' }, [
-                  h('span', null, '省内存档位已调整，重启黑盒语音后才会完全生效。'),
+                  h('span', null, '性能优化设置已调整，重启黑盒语音后才会完全生效。'),
                   h(
                     'button',
                     {
@@ -793,6 +862,12 @@
             if (typeof perfApi.trimWorkingSet === 'function') return perfApi.trimWorkingSet();
             return null;
           },
+          onScreenShareStart: function () {
+            if (typeof perfApi.boostCaptureThread === 'function') {
+              return Promise.resolve(perfApi.boostCaptureThread()).catch(function () {});
+            }
+            return null;
+          },
         });
 
         controller.start();
@@ -800,15 +875,23 @@
           uiState.runtime = Object.assign({}, uiState.runtime, {
             needsRestart: Boolean(runtimeStatus.needsRestart),
             lastTrim: runtimeStatus.lastTrim || null,
+            priorityReplacement: runtimeStatus.priorityReplacement || null,
           });
         }
         if (typeof perfApi.setConfig === 'function') {
-          Promise.resolve(perfApi.setConfig({ enabled: true, mode: uiState.settings.mode }))
+          Promise.resolve(
+            perfApi.setConfig({
+              enabled: true,
+              mode: uiState.settings.mode,
+              replacePriorityWorkers: uiState.settings.replacePriorityWorkers,
+            }),
+          )
             .then(function (st) {
               if (st && typeof st === 'object') {
                 uiState.runtime = Object.assign({}, uiState.runtime, {
                   needsRestart: Boolean(st.needsRestart),
                   lastTrim: st.lastTrim || null,
+                  priorityReplacement: st.priorityReplacement || uiState.runtime.priorityReplacement || null,
                 });
               }
               notifyUI();

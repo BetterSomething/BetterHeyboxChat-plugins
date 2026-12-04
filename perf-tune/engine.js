@@ -13,13 +13,13 @@
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this, function () {
   'use strict';
 
-  var VERSION = '2.0.3';
+  var VERSION = '2.0.4';
   var DEVICE_CACHE_TTL_MS = 60 * 1000;
   var WRITE_COALESCE_MS = 150;
   var LIGHT_RECLAIM_COOLDOWN_MS = 60 * 1000;
   var ACTIVITY_THROTTLE_MS = 1000;
   var VOLUME_DEADBAND_DELTA = 2;
-  var VOLUME_DEADBAND_MS = 120;
+  var VOLUME_DEADBAND_MS = 1000;
   var BG_CHECK_INTERVAL_MS = 60 * 1000;
   var BLUR_CHECK_DELAY_MS = 350;
   var IMG_MUTATION_DEBOUNCE_MS = 500;
@@ -62,6 +62,7 @@
     renderOpt: true,
     bgTrim: true,
     showBadge: true,
+    replacePriorityWorkers: true,
   };
 
   function normalizeSettings(raw) {
@@ -75,6 +76,7 @@
       renderOpt: src.renderOpt !== false,
       bgTrim: src.bgTrim !== false,
       showBadge: src.showBadge !== false,
+      replacePriorityWorkers: src.replacePriorityWorkers !== false,
     };
   }
 
@@ -1443,7 +1445,9 @@
           needsEmit = true;
         } else if ((prev.level > 0) !== (lvl > 0)) {
           needsEmit = true;
-        } else if (Math.abs(lvl - prev.level) > VOLUME_DEADBAND_DELTA || now - prev.at >= VOLUME_DEADBAND_MS) {
+        } else if (Math.abs(lvl - prev.level) > VOLUME_DEADBAND_DELTA) {
+          needsEmit = true;
+        } else if (lvl > 0 && now - prev.at >= VOLUME_DEADBAND_MS) {
           needsEmit = true;
         }
       }
@@ -1891,6 +1895,74 @@
     };
   }
 
+  function createScreenShareHook(opts) {
+    opts = opts || {};
+    var win = opts.win || (typeof window !== 'undefined' ? window : null);
+    var installed = false;
+    var restoreFns = [];
+    var stats = {
+      screenShareBoosts: 0,
+    };
+
+    function install() {
+      if (installed) return true;
+      var streamLimit =
+        opts.streamLimit ||
+        probeWebpackModule(
+          win,
+          function (c) {
+            return (
+              c &&
+              typeof c === 'object' &&
+              typeof c.prepareJoin === 'function' &&
+              typeof c.beforePublishScreen === 'function'
+            );
+          },
+          ['VOLC_STREAM_LIMIT_FULL', 'prepareJoin', 'beforePublishScreen'],
+          opts,
+        );
+      if (!streamLimit || typeof streamLimit.beforePublishScreen !== 'function') {
+        return false;
+      }
+      saveAndPatchMethod(
+        streamLimit,
+        'beforePublishScreen',
+        function (origBeforePublish) {
+          return function () {
+            if (typeof opts.onScreenShareStart === 'function') {
+              try {
+                opts.onScreenShareStart();
+                stats.screenShareBoosts += 1;
+              } catch (err) {}
+            }
+            return origBeforePublish.apply(this, arguments);
+          };
+        },
+        restoreFns,
+      );
+      installed = true;
+      return true;
+    }
+
+    function uninstall() {
+      while (restoreFns.length) {
+        var fn = restoreFns.pop();
+        try {
+          fn();
+        } catch (err) {}
+      }
+      installed = false;
+    }
+
+    return {
+      install: install,
+      uninstall: uninstall,
+      getStats: function () {
+        return Object.assign({}, stats, { installed: installed });
+      },
+    };
+  }
+
   function createController(opts) {
     opts = opts || {};
     var settings = normalizeSettings(opts.settings);
@@ -1900,6 +1972,7 @@
     var writeCoalescer = createWriteCoalescer(sharedOpts);
     var voiceOptimizer = createVoiceOptimizer(sharedOpts);
     var renderOptimizer = createRenderOptimizer(sharedOpts);
+    var screenShareHook = createScreenShareHook(sharedOpts);
     var scheduler = createScheduler(
       Object.assign({}, sharedOpts, {
         settings: settings,
@@ -1940,6 +2013,9 @@
       if (settings.renderOpt) renderOptimizer.install();
       else renderOptimizer.uninstall();
 
+      if (settings.replacePriorityWorkers) screenShareHook.install();
+      else screenShareHook.uninstall();
+
       scheduler.setSettings(settings);
     }
 
@@ -1957,6 +2033,7 @@
       if (!started) return;
       started = false;
       scheduler.uninstall();
+      screenShareHook.uninstall();
       renderOptimizer.uninstall();
       voiceOptimizer.uninstall();
       writeCoalescer.uninstall();
@@ -1997,6 +2074,7 @@
         writes: ws,
         render: rs,
         scheduler: ss,
+        screenShare: screenShareHook.getStats(),
         totalSavedOps:
           (vs.deviceEnumCached || 0) +
           (vs.spuriousDeviceResetSkipped || 0) +
@@ -2038,6 +2116,7 @@
     createWriteCoalescer: createWriteCoalescer,
     createVoiceOptimizer: createVoiceOptimizer,
     createRenderOptimizer: createRenderOptimizer,
+    createScreenShareHook: createScreenShareHook,
     createScheduler: createScheduler,
     createController: createController,
   };

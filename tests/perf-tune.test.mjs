@@ -175,18 +175,20 @@ async function testNormalizeSettingsAndMetadata() {
   assert.equal(def.mode, 'A');
   assert.equal(def.showBadge, true);
   assert.equal(def.voiceBoost, true);
+  assert.equal(def.replacePriorityWorkers, true);
 
-  const custom = Engine.normalizeSettings({ mode: 'C', showBadge: false, bgTrim: false });
+  const custom = Engine.normalizeSettings({ mode: 'C', showBadge: false, bgTrim: false, replacePriorityWorkers: false });
   assert.equal(custom.mode, 'C');
   assert.equal(custom.showBadge, false);
   assert.equal(custom.bgTrim, false);
+  assert.equal(custom.replacePriorityWorkers, false);
   assert.equal(custom.cacheGuard, true);
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
   const regEntry = registry.plugins.find((p) => p.id === 'perf-tune');
   assert.ok(regEntry, 'registry.json 应包含 perf-tune');
-  assert.equal(manifest.version, '2.0.3');
+  assert.equal(manifest.version, '2.0.5');
   assert.equal(regEntry.version, manifest.version);
   assert.equal(regEntry.desc, manifest.desc);
 
@@ -686,6 +688,28 @@ async function testCacheWriteCoalesceAndRenderOpt() {
   mgr.volumeIndicatorCallback([{ uid: 'u1', level: 80 }]);
   assert.equal(volRenderCalls, 0, '后台隐藏时应跳过音量条渲染更新');
   assert.equal(duckCalls, 1, '后台时仍应保留系统闪避判定');
+
+  // 前台音量死区：静默 0 -> 0 及小幅波动在 1000ms 内应跳过多余 Vue 更新
+  doc.hidden = false;
+  renderOpt.setBackground(false);
+  mgr.volumeIndicatorCallback([{ uid: 'u1', level: 0 }]);
+  const afterZero = volRenderCalls;
+  timers.advance(300);
+  mgr.volumeIndicatorCallback([{ uid: 'u1', level: 0 }]);
+  timers.advance(1500);
+  mgr.volumeIndicatorCallback([{ uid: 'u1', level: 0 }]);
+  assert.equal(volRenderCalls, afterZero, '前台持续静音 0 -> 0 不应重复触发音量条更新');
+
+  mgr.volumeIndicatorCallback([{ uid: 'u1', level: 20 }]);
+  const afterSpeak = volRenderCalls;
+  assert.equal(afterSpeak, afterZero + 1, '开始说话应立即更新');
+  timers.advance(300);
+  mgr.volumeIndicatorCallback([{ uid: 'u1', level: 21 }]);
+  assert.equal(volRenderCalls, afterSpeak, '300ms 周期内小幅波动 (<=2) 应被前台死区跳过');
+  timers.advance(1050);
+  mgr.volumeIndicatorCallback([{ uid: 'u1', level: 21 }]);
+  assert.equal(volRenderCalls, afterSpeak + 1, '超过 1000ms 活跃说话窗口应刷新一次');
+
   renderOpt.uninstall();
 }
 
@@ -862,6 +886,43 @@ async function testDeviceChange164NativeSyncAndLegacyFallback() {
   legacyVoice.uninstall();
 }
 
+async function testScreenShareHookTriggersPriorityBoost() {
+  const doc = createFakeDom('complete');
+  const win = createFakeWin(doc);
+  let origCalled = 0;
+  let boostCalls = 0;
+
+  const streamLimit = {
+    prepareJoin: () => Promise.resolve(),
+    beforePublishScreen(arg) {
+      origCalled += 1;
+      return 'orig-' + String(arg);
+    },
+  };
+
+  const ctrl = Engine.createController({
+    win,
+    document: doc,
+    streamLimit,
+    autoPrewarm: false,
+    settings: { mode: 'A', voiceBoost: false, cacheGuard: false, writeCoalesce: false, renderOpt: false, bgTrim: false, replacePriorityWorkers: true },
+    onScreenShareStart: () => { boostCalls += 1; },
+  });
+
+  ctrl.start();
+  const ret = streamLimit.beforePublishScreen('screen1');
+  assert.equal(ret, 'orig-screen1', 'beforePublishScreen 原返回值应保持不变');
+  assert.equal(origCalled, 1);
+  assert.equal(boostCalls, 1, '开启屏幕共享时应触发采集线程提优回调');
+  assert.equal(ctrl.getDiagnostics().screenShare.screenShareBoosts, 1);
+
+  ctrl.updateSettings({ replacePriorityWorkers: false });
+  streamLimit.beforePublishScreen('screen2');
+  assert.equal(origCalled, 2);
+  assert.equal(boostCalls, 1, '关闭 replacePriorityWorkers 后应卸载屏幕共享 Hook');
+  ctrl.stop();
+}
+
 const tests = [
   ['normalize-and-copy', testNormalizeSettingsAndMetadata],
   ['webpack-163-and-module-sources', testWebpackChunk163AndSharedSources],
@@ -871,6 +932,7 @@ const tests = [
   ['scheduler-hidden-false-tray-and-blur', testSchedulerHiddenFalseTrayAndBlurDetection],
   ['index-async-storage-and-badge', testIndexAsyncStorageHydrationAndBadge],
   ['cache-write-and-render-opt', testCacheWriteCoalesceAndRenderOpt],
+  ['screen-share-hook-priority-boost', testScreenShareHookTriggersPriorityBoost],
 ];
 
 let failed = 0;

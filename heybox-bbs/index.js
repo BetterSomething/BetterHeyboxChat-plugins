@@ -15,6 +15,7 @@
   var routeAdded = false;
   var started = false;
   var entryObs = null;
+  var entryObsLayout = null;
   var signedGetFn = null;
   var httpResolved = false;
 
@@ -242,6 +243,26 @@
     return entry;
   }
 
+  function retargetSidebarObserver() {
+    if (!entryObs) return;
+    var layout = document.querySelector('.left-sidebar-layout');
+    if (layout && layout === entryObsLayout && layout.isConnected !== false) return;
+    entryObs.disconnect();
+    if (layout) {
+      entryObsLayout = layout;
+      entryObs.observe(layout, { childList: true, subtree: false });
+      if (layout.parentNode) {
+        entryObs.observe(layout.parentNode, { childList: true, subtree: false });
+      }
+      return;
+    }
+    entryObsLayout = null;
+    var root = document.getElementById('app') || document.body;
+    if (root) {
+      entryObs.observe(root, { childList: true, subtree: true });
+    }
+  }
+
   function watchSidebar() {
     if (entryObs) return;
     var debounced = 0;
@@ -251,11 +272,12 @@
         debounced = 0;
         ensureEntry();
         ensureSignPanel();
-      }, 100);
+        retargetSidebarObserver();
+      }, 250);
     });
-    entryObs.observe(document.body, { childList: true, subtree: true });
     ensureEntry();
     ensureSignPanel();
+    retargetSidebarObserver();
   }
 
   function hBtn(h, text, kind, onClick) {
@@ -728,12 +750,21 @@
           var self = this;
           this.syncDetailOpen();
           if (this.detailObs) return;
+          this.detailDebounceTimer = 0;
           this.detailObs = new MutationObserver(function () {
-            self.syncDetailOpen();
+            if (self.detailDebounceTimer) return;
+            self.detailDebounceTimer = setTimeout(function () {
+              self.detailDebounceTimer = 0;
+              self.syncDetailOpen();
+            }, 100);
           });
           this.detailObs.observe(document.body, { childList: true, subtree: true });
         },
         stopDetailWatch: function () {
+          if (this.detailDebounceTimer) {
+            clearTimeout(this.detailDebounceTimer);
+            this.detailDebounceTimer = 0;
+          }
           if (!this.detailObs) return;
           this.detailObs.disconnect();
           this.detailObs = null;

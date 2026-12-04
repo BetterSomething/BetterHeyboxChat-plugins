@@ -1148,6 +1148,7 @@
     lastShare = sharing;
     hookPictureInPicture();
     if (!sharing) {
+      detachShareObserver();
       if (pipCanvasActive && origExitPip) {
         origExitPip().catch(function () {});
       }
@@ -1159,6 +1160,7 @@
       lastStatus = '等待屏幕共享…';
       return;
     }
+    attachShareObserver();
     if (settings.overlay) {
       if (!ensureLayer()) {
         lastStatus = '已检测到屏幕共享，等待画面节点…';
@@ -1249,6 +1251,7 @@
     for (var i = 0; i < BUS_EVENTS.length; i++) {
       bus.$on(BUS_EVENTS[i], onIncoming);
     }
+    bus.$on('rtc-cb:screenShareCallback', scheduleShareSync);
     hookedBus = bus;
     return true;
   }
@@ -1362,13 +1365,71 @@
     sendViaOfficial(text);
   }
 
+  function scheduleShareSync() {
+    if (chromeMutating || observerQueued) return;
+    observerQueued = true;
+    var raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 16); };
+    raf(function () {
+      observerQueued = false;
+      if (chromeMutating) return;
+      var now = isScreenSharing();
+      if (!now) {
+        if (lastShare) syncLayer();
+        else detachShareObserver();
+        return;
+      }
+      var host = findShareHost();
+      var operate = findOperateHost();
+      var left = findLeftOperate();
+      var quality = findOfficialQuality();
+      if (
+        now !== lastShare ||
+        (layerEl && host && layerEl.parentNode !== host) ||
+        (settings.input && operate && (!formEl || formEl.parentNode !== operate)) ||
+        (settings.showMode && quality && quality.getAttribute('data-bhchat-mode') !== lastModeLabel) ||
+        (routeEl && left && routeEl.parentNode !== left)
+      ) {
+        syncLayer();
+      }
+    });
+  }
+
+  function attachShareObserver() {
+    if (shareObserver || !window.MutationObserver || !document.body) return;
+    shareObserver = new MutationObserver(scheduleShareSync);
+    shareObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'class'],
+    });
+  }
+
+  function detachShareObserver() {
+    if (!shareObserver) return;
+    shareObserver.disconnect();
+    shareObserver = null;
+  }
+
   function startShareWatch() {
     syncLayer();
     if (window.BHChat && window.BHChat.watch) {
       unwatchShare = window.BHChat.watch(function () {
         var snap = getShareSnapshot();
-        var host = findShareHost();
+        var sharingActive = Boolean(snap.my_screen_sharing || isSharingInfoActive(snap.screen_sharing_info));
         var transport = getTransportSnapshot();
+        if (!sharingActive && !lastShare) {
+          return [
+            '0',
+            String(snap.screen_share_cpt_height || 0),
+            String(transport.transport || ''),
+            String(transport.route || ''),
+            transport.p2pEnabled ? '1' : '0',
+            String(transport.apiType || ''),
+            String(transport.memberCount || 0),
+          ].join('|');
+        }
+        var host = findShareHost();
         return [
           snap.my_screen_sharing ? '1' : '0',
           isSharingInfoActive(snap.screen_sharing_info) ? '1' : '0',
@@ -1383,37 +1444,6 @@
           findOfficialQuality() ? 'q' : '',
         ].join('|');
       }, syncLayer);
-    }
-    if (window.MutationObserver) {
-      shareObserver = new MutationObserver(function () {
-        if (chromeMutating || observerQueued) return;
-        observerQueued = true;
-        var raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 16); };
-        raf(function () {
-          observerQueued = false;
-          if (chromeMutating) return;
-          var now = isScreenSharing();
-          var host = findShareHost();
-          var operate = findOperateHost();
-          var left = findLeftOperate();
-          var quality = findOfficialQuality();
-          if (
-            now !== lastShare ||
-            (now && layerEl && host && layerEl.parentNode !== host) ||
-            (now && settings.input && operate && (!formEl || formEl.parentNode !== operate)) ||
-            (now && settings.showMode && quality && quality.getAttribute('data-bhchat-mode') !== lastModeLabel) ||
-            (now && routeEl && left && routeEl.parentNode !== left)
-          ) {
-            syncLayer();
-          }
-        });
-      });
-      shareObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['style', 'class'],
-      });
     }
   }
 

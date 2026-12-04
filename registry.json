@@ -28,7 +28,7 @@
     {
       "id": "screen-share-danmaku",
       "name": "屏幕共享增强",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "AwCat",
       "desc": "共享画面显示弹幕和连接模式，并可切换 P2P/中转",
       "minClientVersion": "1.56.0"
@@ -68,7 +68,7 @@
     {
       "id": "heybox-bbs",
       "name": "社区功能补全",
-      "version": "1.3.2",
+      "version": "1.3.3",
       "author": "AwCat",
       "desc": "电脑上也能刷小黑盒！为客户端增加社区主页",
       "minClientVersion": "1.56.0"
@@ -76,7 +76,7 @@
     {
       "id": "perf-tune",
       "name": "性能优化",
-      "version": "2.0.3",
+      "version": "2.0.5",
       "author": "AwCat",
       "desc": "加快进语音房速度、降低软件卡顿，并在后台自动省内存",
       "minClientVersion": "1.56.0"
