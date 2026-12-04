@@ -2,7 +2,7 @@
  * 杂项修复：
  * 1. 语音包收藏显示修复（原 laughter-fav-fix）
  * 2. 输入/输出设备过多时，左下角设备菜单限制高度并可滚动
- * 3. 官方发评补上服务端新要求的 query `_rnd`（web 同款 HMAC，不改 body）
+ * 3. 官方接口补上服务端新要求的 query `_rnd`（web 同款 RND16 AES-256-GCM，不改 body）
  * 4. 官方热更新缺陷修复：状态自检修复 + 备份修补/还原外层 app.asar
  * 5. 后台隐藏后“获焦不显示”（窗口隐身）自检与自动拉起
  *
@@ -41,10 +41,16 @@
     hiddenWindowFix: DEFAULTS.hiddenWindowFix,
   };
 
-  var COMMENT_CREATE_RE = /\/bbs\/app\/comment\/create(?:\?|#|$)/i;
-  var COMMENT_RND_KEY = 'Z7mFG4tQp9Ws2LxB8H';
-  var lastCommentStatus = '等待发评…';
+  var RND16_KEY_B64 = 'HFFSTsqmvG3uGxPNXDQW+1VARfqgG4nT6LS1PX7F8NQ=';
+  var RND16_AAD_TEXT = 'heybox-rnd:v16';
+  var XIAOHEIHE_HOST_RE = /(?:^|\.)xiaoheihe\.cn$/i;
+  var NONCE_RE = /^[0-9A-F]{32}$/;
+  var TIME_RE = /^(0|[1-9]\d*)$/;
+  var PATH_BAD_RE = /[\s?#\\]|[^\x21-\x7e]/;
+  var lastCommentStatus = '等待官方接口请求…';
   var nodeCrypto = null;
+  var rnd16KeyBuf = null;
+  var rnd16AadBuf = null;
 
   var hotfixHelper = null;
   var hotfixHelperPath = '';
@@ -450,42 +456,90 @@
     return null;
   }
 
-  function signCommentRnd(nonce, time) {
-    var crypto = getNodeCrypto();
-    if (!crypto) return '';
-    var msg = COMMENT_RND_KEY + String(nonce) + String(time) + ':' + String(nonce);
-    return crypto.createHmac('sha256', COMMENT_RND_KEY).update(msg, 'utf8').digest('hex');
+  function getRnd16KeyBuf() {
+    if (rnd16KeyBuf) return rnd16KeyBuf;
+    if (typeof Buffer === 'undefined') return null;
+    try {
+      var buf = Buffer.from(RND16_KEY_B64, 'base64');
+      if (buf.length === 32) rnd16KeyBuf = buf;
+    } catch (err) {}
+    return rnd16KeyBuf;
   }
 
-  function isCommentCreateUrl(url) {
-    return COMMENT_CREATE_RE.test(String(url || ''));
+  function getRnd16AadBuf() {
+    if (rnd16AadBuf) return rnd16AadBuf;
+    if (typeof Buffer === 'undefined') return null;
+    try {
+      rnd16AadBuf = Buffer.from(RND16_AAD_TEXT, 'utf8');
+    } catch (err) {}
+    return rnd16AadBuf;
+  }
+
+  function signRnd16(nonce, time, pathname) {
+    var crypto = getNodeCrypto();
+    var key = getRnd16KeyBuf();
+    var aad = getRnd16AadBuf();
+    if (!crypto || !key || !aad) return '';
+    if (typeof crypto.createCipheriv !== 'function' || typeof crypto.randomBytes !== 'function') {
+      return '';
+    }
+    var timeStr = String(time);
+    var nonceStr = String(nonce);
+    var pathStr = String(pathname || '/');
+    if (
+      !TIME_RE.test(timeStr) ||
+      !Number.isSafeInteger(Number(timeStr)) ||
+      !NONCE_RE.test(nonceStr) ||
+      pathStr.charAt(0) !== '/' ||
+      PATH_BAD_RE.test(pathStr)
+    ) {
+      return '';
+    }
+    if (pathStr.charAt(pathStr.length - 1) !== '/') pathStr += '/';
+    try {
+      var iv = crypto.randomBytes(12);
+      var cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      cipher.setAAD(aad);
+      var enc = Buffer.concat([
+        cipher.update(JSON.stringify([timeStr, nonceStr, pathStr]), 'utf8'),
+        cipher.final(),
+      ]);
+      var tag = cipher.getAuthTag();
+      var token = Buffer.concat([iv, enc, tag])
+        .toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '');
+      return '16:' + token;
+    } catch (err) {
+      return '';
+    }
   }
 
   function withCommentRnd(url) {
     var raw = String(url || '');
-    if (!raw || !settings.commentRnd || !isCommentCreateUrl(raw)) return raw;
+    if (!raw || !settings.commentRnd) return raw;
     if (/(?:^|[?&])_rnd=/.test(raw)) return raw;
-    var nonce = '';
-    var time = '';
+    var parsed;
     try {
-      var parsed = new URL(raw, 'https://api.xiaoheihe.cn');
-      nonce = parsed.searchParams.get('nonce') || '';
-      time = parsed.searchParams.get('_time') || '';
+      parsed = new URL(raw, 'https://api.xiaoheihe.cn');
     } catch (err) {
       return raw;
     }
-    if (!nonce || !time) {
-      lastCommentStatus = '评论请求缺少 nonce/_time，未补签名';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return raw;
+    if (!XIAOHEIHE_HOST_RE.test(parsed.hostname || '')) return raw;
+    var nonce = parsed.searchParams.get('nonce') || '';
+    var time = parsed.searchParams.get('_time') || '';
+    if (!nonce || !time) return raw;
+    if (!getNodeCrypto()) {
+      lastCommentStatus = '当前环境没有 crypto，无法补 RND16 签名';
       return raw;
     }
-    var hex = signCommentRnd(nonce, time);
-    if (!hex) {
-      lastCommentStatus = '当前环境没有 crypto，无法补签名';
-      return raw;
-    }
-    lastCommentStatus = '已为评论请求补上签名';
+    var rnd = signRnd16(nonce, time, parsed.pathname);
+    if (!rnd) return raw;
+    lastCommentStatus = '已补上 RND16 签名: ' + parsed.pathname;
     var sep = raw.indexOf('?') >= 0 ? '&' : '?';
-    return raw + sep + '_rnd=' + encodeURIComponent('15:' + hex);
+    return raw + sep + '_rnd=' + encodeURIComponent(rnd);
   }
 
   function wrapNetwork() {
@@ -499,7 +553,12 @@
           if (url !== input) input = url;
         } else if (input && input.url) {
           url = withCommentRnd(input.url);
-          if (url !== input.url) input = url;
+          if (url !== input.url) {
+            input =
+              typeof Request === 'function' && input instanceof Request
+                ? new Request(url, input)
+                : url;
+          }
         }
         if (init && init.method) method = init.method;
         else if (input && input.method) method = input.method;
@@ -1202,14 +1261,14 @@
             { class: 'bhchat-hint' },
             '左下角输入/输出设备菜单不再撑出窗口，按键说话和音量会留在下面。',
           ),
-          h('div', { class: 'cell-title' }, '官方评论'),
+          h('div', { class: 'cell-title' }, '接口签名（RND16）'),
           h('div', { class: 'bhchat-list' }, [
-            toggleRow(h, '发评时补上服务端要求的签名', this.commentRnd, this.onToggleCommentRnd),
+            toggleRow(h, '为官方接口自动补上 RND16 签名', this.commentRnd, this.onToggleCommentRnd),
           ]),
           h(
             'p',
             { class: 'bhchat-hint' },
-            '桌面发评缺 query _rnd 会提示「缺失参数」。只改签名，不改正文。',
+            '桌面端发评等接口缺 _rnd=16:... 会提示「评论功能暂不可用」或「缺失参数」。只补 query 签名，不改请求正文。',
           ),
           h('p', { class: 'bhchat-hint' }, this.commentStatus),
           h('div', { class: 'cell-title' }, '官方热更新修复'),
