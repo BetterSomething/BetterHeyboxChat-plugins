@@ -171,16 +171,30 @@ function makeFakeTimers() {
 }
 
 async function testNormalizeSettingsAndMetadata() {
+  assert.equal(Engine.VERSION, '2.1.0');
+  assert.deepEqual(Engine.DOM_TRIM_LIMITS_BY_MODE, { A: 300, B: 200, C: 120 });
+
   const def = Engine.normalizeSettings();
   assert.equal(def.mode, 'A');
   assert.equal(def.showBadge, true);
   assert.equal(def.voiceBoost, true);
+  assert.equal(def.domTrim, true);
+  assert.equal(def.ecoQos, true);
   assert.equal(def.replacePriorityWorkers, true);
 
-  const custom = Engine.normalizeSettings({ mode: 'C', showBadge: false, bgTrim: false, replacePriorityWorkers: false });
+  const custom = Engine.normalizeSettings({
+    mode: 'C',
+    showBadge: false,
+    bgTrim: false,
+    domTrim: false,
+    ecoQos: false,
+    replacePriorityWorkers: false,
+  });
   assert.equal(custom.mode, 'C');
   assert.equal(custom.showBadge, false);
   assert.equal(custom.bgTrim, false);
+  assert.equal(custom.domTrim, false);
+  assert.equal(custom.ecoQos, false);
   assert.equal(custom.replacePriorityWorkers, false);
   assert.equal(custom.cacheGuard, true);
 
@@ -188,7 +202,7 @@ async function testNormalizeSettingsAndMetadata() {
   const registry = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
   const regEntry = registry.plugins.find((p) => p.id === 'perf-tune');
   assert.ok(regEntry, 'registry.json 应包含 perf-tune');
-  assert.equal(manifest.version, '2.0.5');
+  assert.equal(manifest.version, '2.1.0');
   assert.equal(regEntry.version, manifest.version);
   assert.equal(regEntry.desc, manifest.desc);
 
@@ -197,6 +211,8 @@ async function testNormalizeSettingsAndMetadata() {
     assert.ok(!indexSrc.includes(jargon), `index.js 用户文案不应包含术语: ${jargon}`);
     assert.ok(!manifest.desc.includes(jargon), `manifest.json desc 不应包含术语: ${jargon}`);
   }
+  assert.ok(indexSrc.includes('长聊天防卡顿'), 'index.js 应包含长聊天防卡顿开关');
+  assert.ok(indexSrc.includes('后台省电模式'), 'index.js 应包含后台省电模式开关');
 }
 
 async function testWebpackChunk163AndSharedSources() {
@@ -472,6 +488,8 @@ async function testIndexAsyncStorageHydrationAndBadge() {
   let readyCb = null;
   let registeredPanel = null;
   const setConfigCalls = [];
+  const ecoQosCalls = [];
+  let winState = { visible: true, minimized: false, ok: true };
   const stored = {
     settings: { mode: 'C', voiceBoost: true, cacheGuard: true, writeCoalesce: true, renderOpt: true, bgTrim: true, showBadge: true },
     voiceMeta: { apiType: 'volc_electron', appId: '6566ac08b5d7e6016db47681' },
@@ -522,7 +540,8 @@ async function testIndexAsyncStorageHydrationAndBadge() {
           breakdown: { browserKb: 40960, rendererKb: 81920, gpuKb: 30720, utilityKb: 10240, otherKb: 0 },
         });
       },
-      getWindowState() { return Promise.resolve({ visible: true, minimized: false, ok: true }); },
+      getWindowState() { return Promise.resolve(Object.assign({}, winState)); },
+      setEcoQos(enabled) { ecoQosCalls.push(enabled); return Promise.resolve({ ok: true }); },
       lightReclaim() { return Promise.resolve({ ok: true }); },
       trimWorkingSet() { return Promise.resolve({ ok: true }); },
     },
@@ -579,6 +598,20 @@ async function testIndexAsyncStorageHydrationAndBadge() {
   const activeModes = modeButtons.filter((b) => String(b.data.class || '').includes('is-active')).map((b) => b.data.attrs['data-mode']);
   assert.deepEqual(activeModes, ['C'], '打开设置页面时应显示已保存的 C 档为激活状态');
 
+  const toggleButtons = findVNodes(vnode, (n) => n.tag === 'button' && n.data.attrs && n.data.attrs['data-key']);
+  const toggleKeys = toggleButtons.map((b) => b.data.attrs['data-key']);
+  assert.ok(toggleKeys.includes('domTrim'), '面板开关应包含 domTrim');
+  assert.ok(toggleKeys.includes('ecoQos'), '面板开关应包含 ecoQos');
+
+  // 验证后台切入时 index.js 联动 BHChat.perf.setEcoQos(true)，stop() 时强制恢复 setEcoQos(false)
+  winState = { visible: false, minimized: false, ok: true };
+  doc.hidden = true;
+  doc.emit('visibilitychange');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(ecoQosCalls, [true], '后台隐藏时 index.js 应调用 BHChat.perf.setEcoQos(true)');
+  doc.hidden = false;
+  winState = { visible: true, minimized: false, ok: true };
+
   // 验证右下角内存小标
   const badge = doc.getElementById('bhchat-perf-mem');
   assert.ok(badge, '应挂载右下角 #bhchat-perf-mem 资源占用标签');
@@ -599,6 +632,7 @@ async function testIndexAsyncStorageHydrationAndBadge() {
   registeredPanel.component.beforeDestroy.call(fakeVm);
   win.BHChat.perfTune.stop();
   assert.equal(doc.getElementById('bhchat-perf-mem'), null, 'stop() 后应清理小标');
+  assert.deepEqual(ecoQosCalls, [true, false], 'stop() 后应强制调用 BHChat.perf.setEcoQos(false) 恢复');
 }
 
 async function testCacheWriteCoalesceAndRenderOpt() {
@@ -923,6 +957,344 @@ async function testScreenShareHookTriggersPriorityBoost() {
   ctrl.stop();
 }
 
+async function testDomTrimmerCssAndSafeVueTrim() {
+  const doc = createFakeDom('complete');
+  const win = createFakeWin(doc);
+  const timers = makeFakeTimers();
+
+  const makeMessages = (count) =>
+    Array.from({ length: count }, (_, idx) => ({ msg_id: 'm-' + (idx + 1), content: 'hello ' + idx }));
+
+  const msgList = makeMessages(350);
+  const scroller = { scrollHeight: 2000, scrollTop: 1300, clientHeight: 600 }; // 距底 100 <= 180
+
+  const trimmer = Engine.createDomTrimmer({
+    win,
+    document: doc,
+    mode: 'A',
+    getMessageList: () => msgList,
+    getScrollContainer: () => scroller,
+    setIntervalFn: timers.setIntervalFn,
+    clearIntervalFn: timers.clearIntervalFn,
+  });
+
+  assert.equal(trimmer.install(), true);
+  let st = trimmer.getStats();
+  assert.equal(st.installed, true);
+  assert.equal(st.cssInjected, true);
+  assert.equal(st.mode, 'A');
+  assert.equal(st.limit, 300);
+
+  const styleNodes = doc.head.children.filter(
+    (el) => el.tagName === 'STYLE' && el.getAttribute('data-bhchat-plugin') === 'perf-tune-dom-trim',
+  );
+  assert.equal(styleNodes.length, 1, 'install 应注入 perf-tune-dom-trim 样式');
+  assert.ok(styleNodes[0].textContent.includes('content-visibility:auto'), '样式应包含 content-visibility:auto');
+  assert.ok(styleNodes[0].textContent.includes('contain-intrinsic-size:auto 56px'), '样式应包含 contain-intrinsic-size');
+
+  // 1) A 档上限 300：从 350 原位 splice 掉最老的 50 条
+  const rA = trimmer.trimNow();
+  assert.equal(rA.trimmed, 50);
+  assert.equal(msgList.length, 300);
+  assert.equal(msgList[0].msg_id, 'm-51', '应从头部移除最早消息并保留最新消息');
+  assert.equal(msgList[msgList.length - 1].msg_id, 'm-350');
+
+  // 2) 未超限时不动
+  const rNoop = trimmer.trimNow();
+  assert.equal(rNoop.trimmed, 0);
+  assert.equal(rNoop.reason, 'within-limit');
+  assert.equal(msgList.length, 300);
+
+  // 3) 切到 B 档（上限 200），但用户正在上翻历史记录（距底 900 > 180）：绝不裁剪
+  trimmer.setMode('B');
+  assert.equal(trimmer.getStats().limit, 200);
+  scroller.scrollTop = 500;
+  const rUp = trimmer.trimNow();
+  assert.equal(rUp.trimmed, 0);
+  assert.equal(rUp.skipped, true);
+  assert.equal(rUp.reason, 'scrolling-up');
+  assert.equal(msgList.length, 300, '用户上翻看历史时绝不能裁剪');
+  assert.equal(trimmer.getStats().skippedScrollingUp, 1);
+
+  // 4) 回到底部附近后 B 档正常裁到 200
+  scroller.scrollTop = 1250; // 距底 150 <= 180
+  const rB = trimmer.trimNow();
+  assert.equal(rB.trimmed, 100);
+  assert.equal(msgList.length, 200);
+  assert.equal(msgList[0].msg_id, 'm-151');
+
+  // 5) 切到 C 档（上限 120）裁到 120
+  trimmer.setMode('C');
+  assert.equal(trimmer.getStats().limit, 120);
+  const rC = trimmer.trimNow();
+  assert.equal(rC.trimmed, 80);
+  assert.equal(msgList.length, 120);
+  assert.equal(msgList[0].msg_id, 'm-231');
+  assert.equal(trimmer.getStats().messagesTrimmed, 230);
+
+  // 6) uninstall 清理样式与定时器
+  trimmer.uninstall();
+  st = trimmer.getStats();
+  assert.equal(st.installed, false);
+  assert.equal(st.cssInjected, false);
+  assert.equal(
+    doc.head.children.filter((el) => el.getAttribute('data-bhchat-plugin') === 'perf-tune-dom-trim').length,
+    0,
+    'uninstall 应移除注入样式',
+  );
+  assert.equal(timers.pendingCount(), 0, 'uninstall 应清理定时周期');
+
+  // 7) 默认从 Vuex store 探测消息数组并接入 controller（计入 totalSavedOps）
+  const storeMsgList = makeMessages(150);
+  win.BHChat = {
+    getStore: () => ({
+      state: {
+        misc: { msg_list: ['not-a-msg-object'] },
+        chat: { cur_channel_msg_list: storeMsgList },
+      },
+    }),
+  };
+  const ctrl = Engine.createController({
+    win,
+    document: doc,
+    autoPrewarm: false,
+    settings: {
+      mode: 'C',
+      domTrim: true,
+      voiceBoost: false,
+      cacheGuard: false,
+      writeCoalesce: false,
+      renderOpt: false,
+      bgTrim: false,
+      replacePriorityWorkers: false,
+    },
+    setIntervalFn: timers.setIntervalFn,
+    clearIntervalFn: timers.clearIntervalFn,
+  });
+  ctrl.start();
+  await ctrl.optimizeNow();
+  assert.equal(storeMsgList.length, 120, 'controller optimizeNow 应自动探测 Vuex 消息列表并按 C 档裁至 120');
+  const diag = ctrl.getDiagnostics();
+  assert.equal(diag.domTrim.messagesTrimmed, 30);
+  assert.ok(diag.totalSavedOps >= 30, 'domTrim 裁剪条数应计入 totalSavedOps');
+  ctrl.stop();
+}
+
+async function testSchedulerEcoQosLifecycle() {
+  const doc = createFakeDom('complete');
+  const win = createFakeWin(doc);
+  const timers = makeFakeTimers();
+  let winState = { visible: true, minimized: false, ok: true };
+  const ecoEvents = [];
+
+  const sched = Engine.createScheduler({
+    win,
+    document: doc,
+    settings: { mode: 'A', bgTrim: false, ecoQos: true },
+    nowFn: timers.nowFn,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    setIntervalFn: timers.setIntervalFn,
+    clearIntervalFn: timers.clearIntervalFn,
+    getWindowState: () => Object.assign({}, winState),
+    onEcoQosChange: (enabled) => ecoEvents.push(enabled),
+  });
+
+  sched.install();
+  await Promise.resolve();
+  assert.deepEqual(ecoEvents, [], '前台启动时不应开启 EcoQoS');
+  assert.equal(sched.getStats().ecoQosActive, false);
+  assert.equal(sched.getStats().ecoQosToggles, 0);
+
+  // 切到后台：开启一次
+  winState = { visible: false, minimized: false, ok: true };
+  await sched.tickNow();
+  assert.deepEqual(ecoEvents, [true], '切后台应触发 onEcoQosChange(true)');
+  assert.equal(sched.getStats().ecoQosActive, true);
+  assert.equal(sched.getStats().ecoQosToggles, 1);
+
+  // 后台同态再 tick：不重复调用
+  await sched.tickNow();
+  await sched.tickNow();
+  assert.deepEqual(ecoEvents, [true], '同态后台不应重复触发 onEcoQosChange');
+  assert.equal(sched.getStats().ecoQosToggles, 1);
+
+  // 切回前台：立即关闭
+  winState = { visible: true, minimized: false, ok: true };
+  await sched.tickNow();
+  assert.deepEqual(ecoEvents, [true, false], '回前台应触发 onEcoQosChange(false)');
+  assert.equal(sched.getStats().ecoQosActive, false);
+  assert.equal(sched.getStats().ecoQosToggles, 2);
+
+  // 再次切后台后直接 uninstall：强制恢复关闭
+  winState = { visible: true, minimized: true, ok: true };
+  await sched.tickNow();
+  assert.deepEqual(ecoEvents, [true, false, true]);
+  sched.uninstall();
+  assert.deepEqual(ecoEvents, [true, false, true, false], 'uninstall 应强制关闭 EcoQoS');
+  assert.equal(sched.getStats().ecoQosActive, false);
+
+  // ecoQos: false 时切后台绝不开启
+  const ecoEventsDisabled = [];
+  const schedDisabled = Engine.createScheduler({
+    win,
+    document: doc,
+    settings: { mode: 'A', bgTrim: false, ecoQos: false },
+    nowFn: timers.nowFn,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    setIntervalFn: timers.setIntervalFn,
+    clearIntervalFn: timers.clearIntervalFn,
+    getWindowState: () => ({ visible: false, minimized: true, ok: true }),
+    onEcoQosChange: (enabled) => ecoEventsDisabled.push(enabled),
+  });
+  schedDisabled.install();
+  await schedDisabled.tickNow();
+  assert.deepEqual(ecoEventsDisabled, [], 'ecoQos 为 false 时切后台不应开启 EcoQoS');
+  assert.equal(schedDisabled.getStats().ecoQosActive, false);
+
+  // 后台期间把开关打开再关闭，应实时联动
+  schedDisabled.setSettings({ ecoQos: true });
+  assert.deepEqual(ecoEventsDisabled, [true], '后台开启 ecoQos 开关应立即生效');
+  schedDisabled.setSettings({ ecoQos: false });
+  assert.deepEqual(ecoEventsDisabled, [true, false], '关闭 ecoQos 开关应立即恢复');
+  schedDisabled.uninstall();
+}
+
+async function testProbeWebpackModulePrefersSharedFinder() {
+  let chunkPushCalls = 0;
+  let sharedFinderCalls = [];
+  const sharedHit = { marker: 'from-shared' };
+  const fallbackHit = { marker: 'from-chunk' };
+
+  const fakeReq = (id) => {
+    const out = { exports: {} };
+    fakeReq.m[id](out);
+    return out.exports;
+  };
+  fakeReq.c = {};
+  fakeReq.m = {
+    m1(m) {
+      // marker: shared_fallback_probe
+      m.exports = { A: fallbackHit };
+    },
+  };
+
+  const win = {
+    __bhchat_find_module__(cacheKey, validator, markers) {
+      sharedFinderCalls.push({ cacheKey, markers });
+      if (cacheKey === 'hit-key' && validator(sharedHit)) return sharedHit;
+      return null;
+    },
+    webpackChunkheybox_chat: {
+      push(chunk) {
+        chunkPushCalls += 1;
+        chunk[2](fakeReq);
+      },
+    },
+  };
+
+  const res1 = Engine.probeWebpackModule(
+    win,
+    (c) => c && c.marker === 'from-shared',
+    ['shared_fallback_probe'],
+    { cacheKey: 'hit-key' },
+  );
+  assert.equal(res1, sharedHit, '应优先命中 win.__bhchat_find_module__');
+  assert.equal(sharedFinderCalls.length, 1);
+  assert.equal(chunkPushCalls, 0, '命中共享查找器时不应触发本地 webpackChunk 探测');
+
+  // 共享查找器返回 null 时平滑回退到原逻辑
+  const res2 = Engine.probeWebpackModule(
+    win,
+    (c) => c && c.marker === 'from-chunk',
+    ['shared_fallback_probe'],
+    { cacheKey: 'miss-key' },
+  );
+  assert.equal(res2, fallbackHit, '共享查找器未命中时应回退到原 webpackChunk 逻辑');
+  assert.equal(chunkPushCalls, 1);
+
+  // 显式传 opts.findModule 时仍优先自定义查找器
+  const customHit = { marker: 'custom' };
+  const res3 = Engine.probeWebpackModule(win, () => true, [], {
+    cacheKey: 'hit-key',
+    findModule: () => customHit,
+  });
+  assert.equal(res3, customHit, '传入 opts.findModule 时应优先使用自定义查找器');
+}
+
+async function testRenderOptimizerUsesSharedDomObserver() {
+  const doc = createFakeDom('complete');
+  const win = createFakeWin(doc);
+  const timers = makeFakeTimers();
+  let nativeObserverCreated = 0;
+  let sharedCallback = null;
+  let sharedOpts = null;
+  let disposedCount = 0;
+
+  win.MutationObserver = function FakeMutationObserver() {
+    nativeObserverCreated += 1;
+    this.observe = () => {};
+    this.disconnect = () => {};
+  };
+  win.BHChat = {
+    dom: {
+      observe(cb, opts) {
+        sharedCallback = cb;
+        sharedOpts = opts;
+        return () => {
+          disposedCount += 1;
+        };
+      },
+    },
+  };
+
+  const renderOpt = Engine.createRenderOptimizer({
+    win,
+    document: doc,
+    nowFn: timers.nowFn,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  renderOpt.install();
+  assert.equal(renderOpt.getStats().usingSharedObserver, true, '存在 BHChat.dom.observe 时应使用共享观察器');
+  assert.equal(nativeObserverCreated, 0, '使用共享观察器时不应自建 MutationObserver');
+  assert.equal(sharedOpts && sharedOpts.debounceMs, 500, '应传递 debounceMs 选项');
+
+  const container = doc.createElement('div');
+  const lazyImg = doc.createElement('img');
+  container.appendChild(lazyImg);
+  sharedCallback([container]);
+  assert.equal(lazyImg.getAttribute('decoding'), 'async', '共享观察器回调的新增图片应被标记异步解码');
+  assert.equal(renderOpt.getStats().imagesAsyncTagged, 1);
+
+  renderOpt.uninstall();
+  assert.equal(disposedCount, 1, 'uninstall 应调用共享观察器返回的 dispose()');
+  assert.equal(renderOpt.getStats().usingSharedObserver, false);
+
+  // 降级验证：无 BHChat.dom.observe 时走独立 MutationObserver
+  const winLegacy = createFakeWin(doc);
+  let legacyObserved = 0;
+  let legacyDisconnected = 0;
+  winLegacy.MutationObserver = function LegacyMutationObserver() {
+    this.observe = () => { legacyObserved += 1; };
+    this.disconnect = () => { legacyDisconnected += 1; };
+  };
+  const legacyOpt = Engine.createRenderOptimizer({
+    win: winLegacy,
+    document: doc,
+    nowFn: timers.nowFn,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+  legacyOpt.install();
+  assert.equal(legacyOpt.getStats().usingSharedObserver, false);
+  assert.equal(legacyObserved, 1, '无共享观察器时应降级到独立 MutationObserver');
+  legacyOpt.uninstall();
+  assert.equal(legacyDisconnected, 1);
+}
+
 const tests = [
   ['normalize-and-copy', testNormalizeSettingsAndMetadata],
   ['webpack-163-and-module-sources', testWebpackChunk163AndSharedSources],
@@ -933,6 +1305,10 @@ const tests = [
   ['index-async-storage-and-badge', testIndexAsyncStorageHydrationAndBadge],
   ['cache-write-and-render-opt', testCacheWriteCoalesceAndRenderOpt],
   ['screen-share-hook-priority-boost', testScreenShareHookTriggersPriorityBoost],
+  ['dom-trimmer-css-and-safe-vue-trim', testDomTrimmerCssAndSafeVueTrim],
+  ['scheduler-eco-qos-lifecycle', testSchedulerEcoQosLifecycle],
+  ['probe-webpack-module-shared-finder', testProbeWebpackModulePrefersSharedFinder],
+  ['render-optimizer-shared-dom-observer', testRenderOptimizerUsesSharedDomObserver],
 ];
 
 let failed = 0;

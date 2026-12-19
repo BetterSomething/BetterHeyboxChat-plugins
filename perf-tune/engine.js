@@ -13,7 +13,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this, function () {
   'use strict';
 
-  var VERSION = '2.0.4';
+  var VERSION = '2.1.0';
   var DEVICE_CACHE_TTL_MS = 60 * 1000;
   var WRITE_COALESCE_MS = 150;
   var LIGHT_RECLAIM_COOLDOWN_MS = 60 * 1000;
@@ -23,6 +23,15 @@
   var BG_CHECK_INTERVAL_MS = 60 * 1000;
   var BLUR_CHECK_DELAY_MS = 350;
   var IMG_MUTATION_DEBOUNCE_MS = 500;
+  var DOM_TRIM_INTERVAL_MS = 90 * 1000;
+  var DOM_TRIM_SCROLL_BOTTOM_THRESHOLD = 180;
+  var DOM_TRIM_STYLE_ID = 'perf-tune-dom-trim';
+
+  var DOM_TRIM_LIMITS_BY_MODE = {
+    A: 300,
+    B: 200,
+    C: 120,
+  };
 
   var LIMITS_BY_MODE = {
     A: {
@@ -61,6 +70,8 @@
     writeCoalesce: true,
     renderOpt: true,
     bgTrim: true,
+    domTrim: true,
+    ecoQos: true,
     showBadge: true,
     replacePriorityWorkers: true,
   };
@@ -75,6 +86,8 @@
       writeCoalesce: src.writeCoalesce !== false,
       renderOpt: src.renderOpt !== false,
       bgTrim: src.bgTrim !== false,
+      domTrim: src.domTrim !== false,
+      ecoQos: src.ecoQos !== false,
       showBadge: src.showBadge !== false,
       replacePriorityWorkers: src.replacePriorityWorkers !== false,
     };
@@ -153,6 +166,11 @@
       try {
         var direct = opts.findModule(validator, sourceMarkers);
         if (direct) return direct;
+      } catch (err) {}
+    } else if (win && typeof win.__bhchat_find_module__ === 'function') {
+      try {
+        var shared = win.__bhchat_find_module__(opts.cacheKey || '', validator, sourceMarkers, opts);
+        if (shared) return shared;
       } catch (err) {}
     }
     var req = acquireWebpackRequire(win, opts);
@@ -334,7 +352,7 @@
           );
         },
         ['cache_limit', 'setLimit', 'getLimit'],
-        opts,
+        opts.cacheKey ? opts : Object.assign({}, opts, { cacheKey: 'perf-tune:cache' }),
       );
       return cache;
     }
@@ -750,7 +768,7 @@
             );
           },
           ['VOLC_STREAM_LIMIT_FULL', 'prepareJoin', 'beforePublishScreen'],
-          opts,
+          opts.cacheKey ? opts : Object.assign({}, opts, { cacheKey: 'perf-tune:streamLimit' }),
         );
       rtcSdk = opts.rtcSdk || (streamLimit && streamLimit.rtcSdk) || null;
       eventBus = findEventBus(win, opts);
@@ -1404,6 +1422,8 @@
     var backgroundFlag = false;
     var styleNode = null;
     var imgObserver = null;
+    var sharedObserverDispose = null;
+    var usingSharedObserver = false;
     var imgTimer = null;
     var initImgTimer = null;
     var pendingNodes = [];
@@ -1550,29 +1570,61 @@
         }
       }
 
-      var MutationObs = (win && win.MutationObserver) || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
-      if (MutationObs && doc && (doc.body || doc.documentElement)) {
-        imgObserver = new MutationObs(function (mutations) {
-          for (var i = 0; i < mutations.length; i += 1) {
-            var added = mutations[i].addedNodes;
-            if (!added) continue;
-            for (var j = 0; j < added.length; j += 1) {
-              if (added[j] && added[j].nodeType === 1) {
-                pendingNodes.push(added[j]);
+      usingSharedObserver = false;
+      sharedObserverDispose = null;
+      var sharedDom = win && win.BHChat && win.BHChat.dom;
+      if (sharedDom && typeof sharedDom.observe === 'function') {
+        try {
+          var disposeShared = sharedDom.observe(
+            function (addedElements) {
+              if (!installed || !addedElements) return;
+              var list =
+                typeof addedElements.length === 'number'
+                  ? addedElements
+                  : typeof Array.from === 'function'
+                    ? Array.from(addedElements)
+                    : [];
+              if (list.length > 0) {
+                tagAsyncImages(list);
+              }
+            },
+            { debounceMs: IMG_MUTATION_DEBOUNCE_MS },
+          );
+          if (typeof disposeShared === 'function') {
+            sharedObserverDispose = disposeShared;
+            usingSharedObserver = true;
+          }
+        } catch (err) {
+          sharedObserverDispose = null;
+          usingSharedObserver = false;
+        }
+      }
+
+      if (!usingSharedObserver) {
+        var MutationObs = (win && win.MutationObserver) || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+        if (MutationObs && doc && (doc.body || doc.documentElement)) {
+          imgObserver = new MutationObs(function (mutations) {
+            for (var i = 0; i < mutations.length; i += 1) {
+              var added = mutations[i].addedNodes;
+              if (!added) continue;
+              for (var j = 0; j < added.length; j += 1) {
+                if (added[j] && added[j].nodeType === 1) {
+                  pendingNodes.push(added[j]);
+                }
               }
             }
-          }
-          if (!imgTimer && pendingNodes.length > 0) {
-            imgTimer = setTimeoutFn(function () {
-              imgTimer = null;
-              var batch = pendingNodes.splice(0, pendingNodes.length);
-              tagAsyncImages(batch);
-            }, IMG_MUTATION_DEBOUNCE_MS);
-          }
-        });
-        try {
-          imgObserver.observe(doc.body || doc.documentElement, { childList: true, subtree: true });
-        } catch (err) {}
+            if (!imgTimer && pendingNodes.length > 0) {
+              imgTimer = setTimeoutFn(function () {
+                imgTimer = null;
+                var batch = pendingNodes.splice(0, pendingNodes.length);
+                tagAsyncImages(batch);
+              }, IMG_MUTATION_DEBOUNCE_MS);
+            }
+          });
+          try {
+            imgObserver.observe(doc.body || doc.documentElement, { childList: true, subtree: true });
+          } catch (err) {}
+        }
       }
 
       syncCssPauseClass(doc && doc.hidden);
@@ -1587,6 +1639,13 @@
           fn();
         } catch (err) {}
       }
+      if (sharedObserverDispose) {
+        try {
+          sharedObserverDispose();
+        } catch (err) {}
+        sharedObserverDispose = null;
+      }
+      usingSharedObserver = false;
       if (imgObserver) {
         try {
           imgObserver.disconnect();
@@ -1620,7 +1679,284 @@
       uninstall: uninstall,
       setBackground: syncCssPauseClass,
       getStats: function () {
-        return Object.assign({}, stats, { installed: installed, background: isBackground() });
+        return Object.assign({}, stats, {
+          installed: installed,
+          background: isBackground(),
+          usingSharedObserver: usingSharedObserver,
+        });
+      },
+    };
+  }
+
+  function createDomTrimmer(opts) {
+    opts = opts || {};
+    var win = opts.win || (typeof window !== 'undefined' ? window : null);
+    var doc = opts.document || (win && win.document) || null;
+    var setIntervalFn = opts.setIntervalFn || setInterval;
+    var clearIntervalFn = opts.clearIntervalFn || clearInterval;
+    var intervalMs =
+      typeof opts.intervalMs === 'number' && opts.intervalMs > 0 ? opts.intervalMs : DOM_TRIM_INTERVAL_MS;
+
+    var initialMode =
+      typeof opts.mode === 'string'
+        ? opts.mode === 'B' || opts.mode === 'C'
+          ? opts.mode
+          : 'A'
+        : normalizeSettings(opts.settings).mode;
+    var mode = initialMode;
+    var limit = DOM_TRIM_LIMITS_BY_MODE[mode] || DOM_TRIM_LIMITS_BY_MODE.A;
+    var installed = false;
+    var styleNode = null;
+    var cssInjected = false;
+    var trimInterval = null;
+    var stats = {
+      messagesTrimmed: 0,
+      skippedScrollingUp: 0,
+    };
+
+    var MESSAGE_LIST_KEYS = [
+      'cur_channel_msg_list',
+      'cur_msg_list',
+      'msg_list',
+      'message_list',
+      'channel_msg_list',
+      'chat_msg_list',
+      'im_msg_list',
+    ];
+
+    function isMessageLike(item) {
+      if (!item || typeof item !== 'object') return false;
+      return (
+        item.msg_id !== undefined ||
+        item.id !== undefined ||
+        item.timestamp !== undefined ||
+        item.content !== undefined
+      );
+    }
+
+    function looksLikeMessageArray(arr) {
+      if (!Array.isArray(arr) || arr.length === 0) return false;
+      return isMessageLike(arr[0]) || isMessageLike(arr[arr.length - 1]);
+    }
+
+    function findMessageArrayInObj(obj) {
+      if (!obj || typeof obj !== 'object') return null;
+      for (var i = 0; i < MESSAGE_LIST_KEYS.length; i += 1) {
+        var key = MESSAGE_LIST_KEYS[i];
+        var val = null;
+        try {
+          val = obj[key];
+        } catch (err) {
+          val = null;
+        }
+        if (looksLikeMessageArray(val)) return val;
+      }
+      return null;
+    }
+
+    function resolveMessageList() {
+      if (typeof opts.getMessageList === 'function') {
+        try {
+          var custom = opts.getMessageList();
+          if (Array.isArray(custom)) return custom;
+        } catch (err) {}
+        return null;
+      }
+      var store = null;
+      try {
+        store =
+          opts.store ||
+          (win && win.BHChat && typeof win.BHChat.getStore === 'function' ? win.BHChat.getStore() : null);
+      } catch (err) {
+        store = null;
+      }
+      if (!store) return null;
+
+      var state = store.state;
+      if (state && typeof state === 'object') {
+        var direct = findMessageArrayInObj(state);
+        if (direct) return direct;
+        var modKeys = Object.keys(state);
+        for (var i = 0; i < modKeys.length; i += 1) {
+          var sub = null;
+          try {
+            sub = state[modKeys[i]];
+          } catch (err) {
+            sub = null;
+          }
+          if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+            var nested = findMessageArrayInObj(sub);
+            if (nested) return nested;
+          }
+        }
+      }
+
+      if (store.getters && typeof store.getters === 'object') {
+        var fromGetter = findMessageArrayInObj(store.getters);
+        if (fromGetter) return fromGetter;
+      }
+      return null;
+    }
+
+    function resolveScrollContainer() {
+      if (typeof opts.getScrollContainer === 'function') {
+        try {
+          return opts.getScrollContainer() || null;
+        } catch (err) {
+          return null;
+        }
+      }
+      if (!doc || typeof doc.querySelectorAll !== 'function') return null;
+      var selectors = [
+        '[class*="message-list"]',
+        '[class*="chat-list"]',
+        '[class*="msg-list"]',
+        '.chat-scroll-container',
+        '.message-scroll',
+      ];
+      for (var i = 0; i < selectors.length; i += 1) {
+        var nodes = null;
+        try {
+          nodes = doc.querySelectorAll(selectors[i]);
+        } catch (err) {
+          nodes = null;
+        }
+        if (!nodes || !nodes.length) continue;
+        for (var j = 0; j < nodes.length; j += 1) {
+          var el = nodes[j];
+          if (
+            el &&
+            typeof el.scrollHeight === 'number' &&
+            typeof el.clientHeight === 'number' &&
+            typeof el.scrollTop === 'number' &&
+            el.clientHeight > 0 &&
+            el.scrollHeight >= el.clientHeight
+          ) {
+            return el;
+          }
+        }
+      }
+      return null;
+    }
+
+    function injectTrimStyle() {
+      if (styleNode) {
+        cssInjected = true;
+        return;
+      }
+      var cssText =
+        '.chat-message-item,.message-item,.im-message-item,.msg-item,' +
+        '[class*="message-list"]>[class*="item"],[class*="chat-list"]>[class*="item"]{' +
+        'content-visibility:auto;contain-intrinsic-size:auto 56px}' +
+        '[class*="modal"],[class*="modal"] *,[class*="dialog"],[class*="dialog"] *,' +
+        '[class*="popup"],[class*="popup"] *,[class*="popover"],[class*="popover"] *,' +
+        '[class*="tooltip"],[class*="tooltip"] *,[class*="dropdown"],[class*="dropdown"] *,' +
+        '[class*="floating"],[class*="floating"] *,[class*="hover-card"],[class*="hover-card"] *,' +
+        '[class*="user-card"],[class*="user-card"] *,.cpt-screen-share-occupy,.cpt-screen-share-occupy *,' +
+        'video,canvas{content-visibility:visible!important;contain-intrinsic-size:auto!important}';
+      if (win && win.BHChat && typeof win.BHChat.injectCSS === 'function') {
+        styleNode = win.BHChat.injectCSS(cssText, DOM_TRIM_STYLE_ID);
+      } else if (doc && doc.head && typeof doc.createElement === 'function') {
+        styleNode = doc.createElement('style');
+        styleNode.setAttribute('data-bhchat-plugin', DOM_TRIM_STYLE_ID);
+        styleNode.textContent = cssText;
+        doc.head.appendChild(styleNode);
+      }
+      cssInjected = Boolean(styleNode);
+    }
+
+    function removeTrimStyle() {
+      if (styleNode && styleNode.parentNode) {
+        try {
+          styleNode.parentNode.removeChild(styleNode);
+        } catch (err) {}
+      }
+      styleNode = null;
+      cssInjected = false;
+    }
+
+    function setMode(nextModeOrSettings) {
+      var nextMode =
+        typeof nextModeOrSettings === 'string'
+          ? nextModeOrSettings === 'B' || nextModeOrSettings === 'C'
+            ? nextModeOrSettings
+            : 'A'
+          : normalizeSettings(nextModeOrSettings).mode;
+      mode = nextMode;
+      limit = DOM_TRIM_LIMITS_BY_MODE[mode] || DOM_TRIM_LIMITS_BY_MODE.A;
+      return limit;
+    }
+
+    function trimNow(trimOpts) {
+      var targetLimit =
+        trimOpts && typeof trimOpts.limit === 'number' && trimOpts.limit > 0 ? trimOpts.limit : limit;
+      var list = resolveMessageList();
+      if (!Array.isArray(list)) {
+        return { trimmed: 0, skipped: false, reason: 'no-list' };
+      }
+      if (list.length <= targetLimit) {
+        return { trimmed: 0, skipped: false, reason: 'within-limit' };
+      }
+      var scroller = resolveScrollContainer();
+      if (
+        scroller &&
+        typeof scroller.scrollHeight === 'number' &&
+        typeof scroller.scrollTop === 'number' &&
+        typeof scroller.clientHeight === 'number'
+      ) {
+        var distanceToBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (distanceToBottom > DOM_TRIM_SCROLL_BOTTOM_THRESHOLD) {
+          stats.skippedScrollingUp += 1;
+          return { trimmed: 0, skipped: true, reason: 'scrolling-up' };
+        }
+      }
+      var excess = list.length - targetLimit;
+      if (excess <= 0) {
+        return { trimmed: 0, skipped: false, reason: 'within-limit' };
+      }
+      list.splice(0, excess);
+      stats.messagesTrimmed += excess;
+      return { trimmed: excess, skipped: false, remaining: list.length };
+    }
+
+    function install() {
+      if (installed) return true;
+      injectTrimStyle();
+      if (!trimInterval) {
+        trimInterval = setIntervalFn(function () {
+          if (!installed) return;
+          try {
+            trimNow();
+          } catch (err) {}
+        }, intervalMs);
+      }
+      installed = true;
+      return true;
+    }
+
+    function uninstall() {
+      if (trimInterval) {
+        clearIntervalFn(trimInterval);
+        trimInterval = null;
+      }
+      removeTrimStyle();
+      installed = false;
+    }
+
+    return {
+      install: install,
+      uninstall: uninstall,
+      setMode: setMode,
+      trimNow: trimNow,
+      getStats: function () {
+        return {
+          installed: installed,
+          mode: mode,
+          limit: limit,
+          messagesTrimmed: stats.messagesTrimmed,
+          skippedScrollingUp: stats.skippedScrollingUp,
+          cssInjected: cssInjected,
+        };
       },
     };
   }
@@ -1670,19 +2006,38 @@
 
     var settings = normalizeSettings(opts.settings);
     var installed = false;
+    var installGen = 0;
     var lastActivityAt = nowFn();
     var lastActivityTouchAt = 0;
     var lastLightReclaimAt = 0;
     var lastTrimAt = 0;
     var lastIsBg = Boolean(doc && doc.hidden);
+    var ecoQosActive = false;
     var bgInterval = null;
     var blurCheckTimer = null;
     var listenerCleanups = [];
     var registeredEvents = [];
-    var stats = { bgTrims: 0, bgLightReclaims: 0 };
+    var stats = { bgTrims: 0, bgLightReclaims: 0, ecoQosToggles: 0 };
+
+    function syncEcoQos(shouldEnable) {
+      var next = Boolean(shouldEnable);
+      if (next === ecoQosActive) return;
+      ecoQosActive = next;
+      stats.ecoQosToggles += 1;
+      if (typeof opts.onEcoQosChange === 'function') {
+        try {
+          opts.onEcoQosChange(ecoQosActive);
+        } catch (err) {}
+      }
+    }
 
     function setSettings(next) {
       settings = normalizeSettings(next);
+      if (!settings.ecoQos) {
+        syncEcoQos(false);
+      } else if (installed && lastIsBg) {
+        syncEcoQos(true);
+      }
     }
 
     function recordActivity() {
@@ -1748,11 +2103,16 @@
     }
 
     function runBackgroundCycle() {
+      var gen = installGen;
       var getWinState = typeof opts.getWindowState === 'function' ? opts.getWindowState : function () { return null; };
       return Promise.resolve(getWinState()).then(function (winState) {
+        if (gen !== installGen) {
+          return { skipped: 'uninstalled' };
+        }
         var docHidden = Boolean(doc && doc.hidden);
         var isBg = Boolean(docHidden || isTrayHidden(winState) || (winState && winState.minimized));
         lastIsBg = isBg;
+        syncEcoQos(Boolean(settings.ecoQos && isBg));
         if (typeof opts.onBackgroundChange === 'function') {
           opts.onBackgroundChange(isBg);
         }
@@ -1863,8 +2223,10 @@
     }
 
     function uninstall() {
+      installGen += 1;
       clearBlurCheck();
       stopBgLoop();
+      syncEcoQos(false);
       while (listenerCleanups.length) {
         var fn = listenerCleanups.pop();
         try {
@@ -1890,6 +2252,7 @@
           installed: installed,
           bgLoopRunning: Boolean(bgInterval),
           isBg: lastIsBg,
+          ecoQosActive: ecoQosActive,
         });
       },
     };
@@ -1919,7 +2282,7 @@
             );
           },
           ['VOLC_STREAM_LIMIT_FULL', 'prepareJoin', 'beforePublishScreen'],
-          opts,
+          opts.cacheKey ? opts : Object.assign({}, opts, { cacheKey: 'perf-tune:streamLimit' }),
         );
       if (!streamLimit || typeof streamLimit.beforePublishScreen !== 'function') {
         return false;
@@ -1972,20 +2335,41 @@
     var writeCoalescer = createWriteCoalescer(sharedOpts);
     var voiceOptimizer = createVoiceOptimizer(sharedOpts);
     var renderOptimizer = createRenderOptimizer(sharedOpts);
+    var domTrimmer = createDomTrimmer(Object.assign({}, sharedOpts, { settings: settings }));
     var screenShareHook = createScreenShareHook(sharedOpts);
+    var wasBackground = false;
     var scheduler = createScheduler(
       Object.assign({}, sharedOpts, {
         settings: settings,
         onBackgroundChange: function (isBg) {
-          renderOptimizer.setBackground(isBg);
+          var nextBg = Boolean(isBg);
+          renderOptimizer.setBackground(nextBg);
+          if (wasBackground && !nextBg && settings.domTrim) {
+            try {
+              domTrimmer.trimNow();
+            } catch (err) {}
+          }
+          wasBackground = nextBg;
           if (typeof opts.onBackgroundChange === 'function') {
             try {
-              opts.onBackgroundChange(isBg);
+              opts.onBackgroundChange(nextBg);
+            } catch (err) {}
+          }
+        },
+        onEcoQosChange: function (enabled) {
+          if (typeof opts.onEcoQosChange === 'function') {
+            try {
+              opts.onEcoQosChange(Boolean(enabled));
             } catch (err) {}
           }
         },
         onLightReclaim: function () {
           var list = [cachePatcher.pruneNow()];
+          if (settings.domTrim) {
+            try {
+              domTrimmer.trimNow();
+            } catch (err) {}
+          }
           if (typeof opts.onLightReclaim === 'function') {
             list.push(Promise.resolve(opts.onLightReclaim()).catch(function () {}));
           }
@@ -2013,6 +2397,13 @@
       if (settings.renderOpt) renderOptimizer.install();
       else renderOptimizer.uninstall();
 
+      if (settings.domTrim) {
+        domTrimmer.setMode(settings.mode);
+        domTrimmer.install();
+      } else {
+        domTrimmer.uninstall();
+      }
+
       if (settings.replacePriorityWorkers) screenShareHook.install();
       else screenShareHook.uninstall();
 
@@ -2032,8 +2423,10 @@
     function stop() {
       if (!started) return;
       started = false;
+      wasBackground = false;
       scheduler.uninstall();
       screenShareHook.uninstall();
+      domTrimmer.uninstall();
       renderOptimizer.uninstall();
       voiceOptimizer.uninstall();
       writeCoalescer.uninstall();
@@ -2051,6 +2444,9 @@
       if (settings.cacheGuard) {
         list.push(cachePatcher.pruneNow({ force: true }));
       }
+      if (settings.domTrim) {
+        list.push(Promise.resolve(domTrimmer.trimNow()));
+      }
       if (typeof opts.onLightReclaim === 'function') {
         list.push(Promise.resolve(opts.onLightReclaim()).catch(function () {}));
       }
@@ -2064,6 +2460,7 @@
       var ws = writeCoalescer.getStats();
       var vs = voiceOptimizer.getStats();
       var rs = renderOptimizer.getStats();
+      var dt = domTrimmer.getStats();
       var ss = scheduler.getStats();
       return {
         version: VERSION,
@@ -2073,6 +2470,7 @@
         cache: cs,
         writes: ws,
         render: rs,
+        domTrim: dt,
         scheduler: ss,
         screenShare: screenShareHook.getStats(),
         totalSavedOps:
@@ -2083,7 +2481,8 @@
           (ws.writesDeduped || 0) +
           (ws.writesCoalesced || 0) +
           (rs.volumeUpdatesSkipped || 0) +
-          (cs.cachePruned || 0),
+          (cs.cachePruned || 0) +
+          (dt.messagesTrimmed || 0),
       };
     }
 
@@ -2097,6 +2496,7 @@
       writeCoalescer: writeCoalescer,
       voiceOptimizer: voiceOptimizer,
       renderOptimizer: renderOptimizer,
+      domTrimmer: domTrimmer,
       scheduler: scheduler,
     };
   }
@@ -2106,6 +2506,7 @@
     DEVICE_CACHE_TTL_MS: DEVICE_CACHE_TTL_MS,
     WRITE_COALESCE_MS: WRITE_COALESCE_MS,
     LIMITS_BY_MODE: LIMITS_BY_MODE,
+    DOM_TRIM_LIMITS_BY_MODE: DOM_TRIM_LIMITS_BY_MODE,
     TRIM_POLICY_BY_MODE: TRIM_POLICY_BY_MODE,
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
     normalizeSettings: normalizeSettings,
@@ -2116,6 +2517,7 @@
     createWriteCoalescer: createWriteCoalescer,
     createVoiceOptimizer: createVoiceOptimizer,
     createRenderOptimizer: createRenderOptimizer,
+    createDomTrimmer: createDomTrimmer,
     createScreenShareHook: createScreenShareHook,
     createScheduler: createScheduler,
     createController: createController,

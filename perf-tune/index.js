@@ -1,6 +1,6 @@
 /**
- * BetterHeyboxChat 插件：性能优化 (perf-tune v2.0.5)
- * 专注真实体验优化：进房加速、缓存清理、减少设置频繁写盘、后台省电与省内存。
+ * BetterHeyboxChat 插件：性能优化 (perf-tune v2.1.0)
+ * 专注真实体验优化：进房加速、缓存清理、减少设置频繁写盘、长聊天防卡顿、后台省电与省内存。
  */
 (function () {
   'use strict';
@@ -55,6 +55,16 @@
       desc: '正在看界面时不打扰；只有退到后台闲下来后，才顺手清理闲置内存',
     },
     {
+      key: 'domTrim',
+      title: '长聊天防卡顿',
+      desc: '挂机很久或消息刷屏时自动精简早期界面记录，切频道和滚动更跟手（上翻看历史时不打扰）',
+    },
+    {
+      key: 'ecoQos',
+      title: '后台省电模式',
+      desc: '最小化或缩小到托盘时降低后台耗电与风扇声，切回窗口后立刻恢复全速',
+    },
+    {
       key: 'showBadge',
       title: '右下角显示资源占用',
       desc: '在窗口右下角显示当前、最高、最低内存占用和 CPU 占用',
@@ -100,6 +110,8 @@
       writeCoalesce: true,
       renderOpt: true,
       bgTrim: true,
+      domTrim: true,
+      ecoQos: true,
       showBadge: true,
       replacePriorityWorkers: true,
     },
@@ -470,6 +482,8 @@
       writeCoalesce: src.writeCoalesce !== false,
       renderOpt: src.renderOpt !== false,
       bgTrim: src.bgTrim !== false,
+      domTrim: src.domTrim !== false,
+      ecoQos: src.ecoQos !== false,
       showBadge: src.showBadge !== false,
       replacePriorityWorkers: src.replacePriorityWorkers !== false,
     };
@@ -587,6 +601,8 @@
           var _tick = this.renderTick;
           var diag = uiState.diagnostics || {};
           var voice = diag.voice || {};
+          var domTrimDiag = diag.domTrim || {};
+          var schedDiag = diag.scheduler || {};
           var mem = uiState.memory || {};
           var bd = mem.breakdown || {};
           var lastTrim = uiState.runtime && uiState.runtime.lastTrim;
@@ -651,6 +667,14 @@
                   (lastTrim && lastTrim.ok
                     ? ' | 上次省内存耗时 ' + (lastTrim.durationMs || 0) + 'ms'
                     : ''),
+              ),
+              h(
+                'div',
+                { class: 'bhchat-perf-muted', style: 'margin-top:4px' },
+                '长聊天精简：已精简 ' +
+                  String(domTrimDiag.messagesTrimmed || 0) +
+                  ' 条早期记录 · 后台省电：' +
+                  (schedDiag.ecoQosActive ? '省电中' : uiState.settings.ecoQos ? '待机就绪' : '已关闭'),
               ),
               uiState.runtime &&
               uiState.runtime.priorityReplacement &&
@@ -860,6 +884,12 @@
           },
           onTrimWorkingSet: function () {
             if (typeof perfApi.trimWorkingSet === 'function') return perfApi.trimWorkingSet();
+            return null;
+          },
+          onEcoQosChange: function (enabled) {
+            if (window.BHChat && window.BHChat.perf && typeof window.BHChat.perf.setEcoQos === 'function') {
+              return Promise.resolve(window.BHChat.perf.setEcoQos(Boolean(enabled))).catch(function () {});
+            }
             return null;
           },
           onScreenShareStart: function () {
