@@ -3,7 +3,7 @@
 黑盒语音增强框架 [BetterHeyboxChat](https://github.com/BetterSomething/BetterHeyboxChat) 的插件仓库  
 BHC 从本仓拉取 `registry.json`，用户点安装后再下载对应插件文件夹。
 
-框架只内置插件市场。下面这些官方插件也在本仓，由用户自己决定装哪些
+以下列出部分库内已有的插件
 
 | id | 名称 |
 | --- | --- |
@@ -15,13 +15,14 @@ BHC 从本仓拉取 `registry.json`，用户点安装后再下载对应插件文
 | `official-room-deco` | 强制上传房间自定义背景 |
 | `export-credentials` | 用户凭据导出 |
 | `heybox-dev-mcp` | 开发调试 MCP |
-| `heybox-bbs` | 客户端社区功能补全 |
-| `perf-tune` | 内存优化 |
+| `heybox-bbs` | 社区功能补全 |
+| `perf-tune` | 性能优化（进房加速、长聊天防卡顿、后台省内存与 EcoQoS 省电） |
+| `md3-skin` | MD3 Wallpaper（社区投稿 Material You 皮肤） |
 
 ## 投稿
 
 1. 新建目录 `your-plugin/`（目录名必须等于插件 `id`，小写字母、数字和连字符）。
-2. 放入 `manifest.json` 和入口 `index.js`（可选 `style.css`，额外文件写在 manifest 的 `files` 数组里）。
+2. 放入 `manifest.json` 和入口 `index.js`（可选 `style.css`，额外文件写在 manifest 的 `files` 数组里；纯前端插件推荐接入 `BHChat.definePlugin({ mount(ctx), unmount() })` 支持免重启热插拔，如需重启生效可标注 `"requiresRestart": true`，或显式标注 `"hotReload": true`）。
 3. 在根目录 `registry.json` 的 `plugins` 数组增加一项（id / name / version / author / desc / minClientVersion）。
 4. 发 Pull Request。
 
