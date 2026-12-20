@@ -131,6 +131,33 @@
   font-weight: 700;
 }
 
+/* 配色预览条 */
+.bhchat-md3-preview-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 6px 0 12px;
+}
+
+.bhchat-md3-preview-chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--opacity-1, rgba(0, 0, 0, 0.2));
+  border: 1px solid var(--opacity-2, rgba(255, 255, 255, 0.08));
+}
+
+.bhchat-md3-preview-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex: none;
+  border: 1px solid var(--opacity-3, rgba(255, 255, 255, 0.35));
+}
+
 /* 探查结果列表：不要内层滚动，否则会吞掉面板的滚轮事件 */
 .bhchat-md3-probe {
   max-height: none;
@@ -278,6 +305,11 @@
   border-color: var(--md3-primary, #7dd95e);
 }
 
+.bhchat-md3-wallitem.sel {
+  border-color: var(--md3-primary, #7dd95e);
+  box-shadow: inset 0 0 0 1px var(--md3-primary, #7dd95e);
+}
+
 .bhchat-md3-wallitem {
   cursor: pointer;
 }
@@ -345,6 +377,27 @@
   background: rgba(220, 60, 60, 0.85);
 }
 
+.bhchat-md3-wallitem-moves {
+  position: absolute;
+  right: 3px;
+  bottom: 2px;
+  display: flex;
+  gap: 2px;
+}
+
+.bhchat-md3-wallitem-move {
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 
 /* 相邻的两个设置块之间留缝，否则上下两个 5px 圆角贴在一起会像圆角坏了 */
 .betterheyboxchat-setting-block .bhchat-list + .bhchat-list {
@@ -358,6 +411,7 @@
 /* 左栏快捷入口 */
 .bhchat-md3-rail {
   flex: 0 0 auto;
+  align-self: center;
   width: 48px;
   min-height: 48px;
   box-sizing: border-box;
@@ -390,7 +444,8 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-  z-index: 0;
+  /* 沉到 -1：应用主体保持 z-index:auto，客户端所有弹层/遮罩都按原生顺序叠放 */
+  z-index: -1;
   pointer-events: none;
   background: #000;
 }
@@ -398,7 +453,7 @@
 .bhchat-md3-bgveil {
   position: fixed;
   inset: 0;
-  z-index: 0;
+  z-index: -1;
   pointer-events: none;
 }
 
@@ -476,4 +531,318 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 最小化/切走时停掉毛玻璃，减少 GPU 占用（回来后恢复） */
+body.bhchat-md3-hidden .cpt-channel-sidebar,
+body.bhchat-md3-hidden .friends-sidebar,
+body.bhchat-md3-hidden .left-sidebar-layout,
+body.bhchat-md3-hidden .voice-panel-container,
+body.bhchat-md3-hidden .top-bar,
+body.bhchat-md3-hidden .im-rich-text-message-input,
+body.bhchat-md3-hidden .cpt-channel-search-wrapper,
+body.bhchat-md3-hidden .cpt-private-chat,
+body.bhchat-md3-hidden .link-detail,
+body.bhchat-md3-hidden .cpt-channel-feedback,
+body.bhchat-md3-hidden .cpt-mini-im-expand,
+body.bhchat-md3-hidden .cpt-global-team-chat,
+body.bhchat-md3-hidden .cpt-group-chat-more,
+body.bhchat-md3-hidden .cpt-home-header {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 兜底：万一框架没注入按钮样式，这里自带一套，保证「像能点的样子」 */
+.betterheyboxchat-setting-block .bhchat-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: filter 0.15s ease, background-color 0.15s ease;
+}
+
+.betterheyboxchat-setting-block .bhchat-btn-secondary {
+  background: var(--md3-surface-high, var(--fill-3, #3a3d44));
+  color: var(--text-1, #eceef2);
+  box-shadow: inset 0 0 0 1px var(--md3-outline, rgba(128, 128, 128, 0.35));
+}
+
+.betterheyboxchat-setting-block .bhchat-btn-secondary:hover {
+  filter: brightness(1.15);
+}
+
+.betterheyboxchat-setting-block .bhchat-btn-primary {
+  background: var(--md3-primary, var(--brand-text, #7dd95e));
+  color: var(--md3-on-primary, #10131a);
+}
+
+.betterheyboxchat-setting-block .bhchat-btn-primary:hover {
+  filter: brightness(1.08);
+}
+
+.betterheyboxchat-setting-block .bhchat-btn:active {
+  transform: translateY(1px);
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--opacity-2, rgba(255, 255, 255, 0.06));
+  margin-bottom: 10px;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-seg-btn {
+  flex: 1 1 0;
+  min-width: 72px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2, #a8b0be);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  line-height: 1.25;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-seg-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-1, #eef2f8);
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-seg-btn.on {
+  background: var(--md3-primary, var(--brand-text, #7dd95e));
+  color: var(--md3-on-primary, #10131a);
+  font-weight: 600;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-cardgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--opacity-2, rgba(255, 255, 255, 0.05));
+  border: 1.5px solid transparent;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-card:hover {
+  background: var(--opacity-3, rgba(255, 255, 255, 0.09));
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-card.on {
+  border-color: var(--md3-primary, var(--brand-text, #7dd95e));
+  background: color-mix(in srgb, var(--md3-primary, #7dd95e) 12%, transparent);
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1, #eef2f8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-card-sub {
+  font-size: 11px;
+  color: var(--text-3, #8b93a2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-card-preview {
+  margin-top: 4px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-chipgrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: 10px;
+  background: var(--opacity-2, rgba(255, 255, 255, 0.05));
+  border: 1.5px solid transparent;
+  cursor: pointer;
+  text-align: center;
+  min-width: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-chip:hover {
+  background: var(--opacity-3, rgba(255, 255, 255, 0.09));
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-chip.on {
+  border-color: var(--md3-primary, var(--brand-text, #7dd95e));
+  background: color-mix(in srgb, var(--md3-primary, #7dd95e) 14%, transparent);
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-chip-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1, #eef2f8);
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-chip-sub {
+  font-size: 10px;
+  color: var(--text-3, #8b93a2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-custombox {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--opacity-2, rgba(255, 255, 255, 0.05));
+  border: 1.5px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 10px;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-custombox.on {
+  border-color: var(--md3-primary, var(--brand-text, #7dd95e));
+  background: color-mix(in srgb, var(--md3-primary, #7dd95e) 10%, transparent);
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-custom-row .bhchat-native-input {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--md3-primary, var(--brand-text, #7dd95e));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  margin: 2px 0 8px;
+}
+
+.betterheyboxchat-setting-block .bhchat-md3-fold:hover {
+  background: var(--opacity-2, rgba(255, 255, 255, 0.06));
+}
+
+
+/* 屏幕共享区域：悬停不要出现投影（收窄到具体容器类名，避免通配 * 影响子元素与其他插件 UI） */
+html body .cpt-screen-share-occupy,
+html body .cpt-screen-share-occupy:hover,
+html body .cpt-screen-share-wrapper,
+html body .cpt-screen-share-wrapper:hover,
+html body .cpt-screen-share-wrapper .screen-block,
+html body .cpt-screen-share-wrapper .screen-block:hover,
+html body .cpt-screen-share-preview-card,
+html body .cpt-screen-share-preview-card:hover,
+html body .cpt-screen-share-preview-card-container,
+html body .cpt-screen-share-preview-card-container:hover,
+html body .screen-share-operate,
+html body .screen-share-operate:hover,
+html body .screen-share-operate .black-wrapper,
+html body .screen-share-operate .black-wrapper:hover,
+html body .non-screen-sharing,
+html body .non-screen-sharing:hover {
+  box-shadow: none !important;
+  -webkit-box-shadow: none !important;
+}
+
+html body .cpt-screen-share-occupy:hover,
+html body .cpt-screen-share-wrapper:hover,
+html body .cpt-screen-share-wrapper .screen-block:hover,
+html body .cpt-screen-share-preview-card:hover,
+html body .cpt-screen-share-preview-card-container:hover {
+  filter: none !important;
+  -webkit-filter: none !important;
+}
+
+/* 语音面板 / tooltip：收窄到具体容器类名，避免误伤内部按钮/头像及其他插件 UI */
+html body .cpt-voice-panel,
+html body .cpt-voice-panel:hover,
+html body .cpt-voice-panel.in-home-page,
+html body .cpt-voice-panel.in-home-page:hover,
+html body .voice-panel-container,
+html body .voice-panel-container:hover,
+html body .mini-voice-panel-container,
+html body .mini-voice-panel-container:hover,
+html body .cpt-voice-panel .track-wrapper,
+html body .cpt-voice-panel .icon-container,
+html body .tooltip,
+html body .room-shortcut-tooltip {
+  box-shadow: none !important;
+  -webkit-box-shadow: none !important;
+}
+
+/* 弹层保护：语音面板 / 左栏容器不要建立「包含块」，
+   否则 position:fixed 的弹层（例如语音包面板）会相对这些祖先定位，跑到左栏上面去 */
+html body .cpt-voice-panel,
+html body .cpt-voice-panel.in-home-page,
+html body .voice-panel-container,
+html body .mini-voice-panel-container,
+html body .left-sidebar-layout,
+html body .left-sidebar-layout > .sidebar {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
