@@ -883,22 +883,20 @@
       'html body .cpt-screen-share-wrapper .screen-block,' +
       'html body .cpt-screen-share-wrapper .screen-block:hover,' +
       'html body .cpt-screen-share-preview-card,html body .cpt-screen-share-preview-card:hover,' +
-      'html body .cpt-screen-share-preview-card-container,html body .cpt-screen-share-preview-card-container:hover,' +
-      'html body .cpt-screen-share-occupy *:hover' +
+      'html body .cpt-screen-share-preview-card-container,html body .cpt-screen-share-preview-card-container:hover' +
       '{box-shadow:none !important;filter:none !important}' +
       'html body .cpt-channel-sidebar' +
       '{box-shadow:inset -1px 0 0 0 ' + line + ' !important}' +
       'html body .friends-sidebar' +
       '{box-shadow:inset 1px 0 0 0 ' + line + ' !important}' +
       'html body .voice-panel-container{background-color:' + panel + ' !important}' +
-      // 语音面板 / 屏幕共享：连同内部按钮与 portal 弹层一起清掉投影
-      'html body .cpt-voice-panel,html body .cpt-voice-panel *,html body .cpt-voice-panel:hover,' +
-      'html body .cpt-voice-panel.in-home-page,html body .cpt-voice-panel.in-home-page *,' +
-      'html body .voice-panel-container,html body .voice-panel-container *,' +
-      'html body [class*="voice-panel"],html body [class*="voice-panel"] *,' +
-      'html body [class*="screen-share"],html body [class*="screen-share"] *,' +
-      'html body .cpt-screen-share-occupy,html body .cpt-screen-share-occupy *,' +
-      'html body .tooltip,html body [class*="room-shortcut-tooltip"]' +
+      // 语音面板 / tooltip：收窄到具体容器类名，避免通配 * 覆盖子元素及其他插件 UI
+      'html body .cpt-voice-panel,html body .cpt-voice-panel:hover,' +
+      'html body .cpt-voice-panel.in-home-page,html body .cpt-voice-panel.in-home-page:hover,' +
+      'html body .voice-panel-container,html body .voice-panel-container:hover,' +
+      'html body .mini-voice-panel-container,html body .mini-voice-panel-container:hover,' +
+      'html body .cpt-voice-panel .track-wrapper,html body .cpt-voice-panel .icon-container,' +
+      'html body .tooltip,html body .room-shortcut-tooltip' +
       '{box-shadow:none !important}'
     );
   }
@@ -1302,7 +1300,7 @@
   function popupLayerCss() {
     return (
       'html body .channel-sidebar-drag-line{z-index:150 !important}' +
-      'html body > .cpt-laughter-selector,html body > [class*="-selector"]{z-index:900 !important}' +
+      'html body > .cpt-laughter-selector{z-index:900 !important}' +
       'html body > .column-slider-popover{z-index:910 !important}'
     );
   }
@@ -1933,7 +1931,9 @@
       ensureVideoLayer(meta0.src);
       if (!keepSeed && settings.wallpaperRecolor !== false && meta0.seed) {
         setSeed(meta0.seed, '壁纸取色');
-        persist();
+        return persist().then(function () {
+          return true;
+        });
       }
       apply();
       return Promise.resolve(true);
@@ -1947,7 +1947,9 @@
       var allowRecolor = keepSeed === undefined ? true : !keepSeed;
       if (allowRecolor && settings.wallpaperRecolor !== false && meta && meta.seed) {
         setSeed(meta.seed, '壁纸取色');
-        persist();
+        return persist().then(function () {
+          return true;
+        });
       }
       apply();
       return true;
@@ -2052,36 +2054,53 @@
     settings.wallpapers = (settings.wallpapers || []).filter(function (w) {
       return w.id !== id;
     });
+    var nextId = '';
     if (settings.activeWallId === id) {
       var next = settings.wallpapers[0];
       settings.activeWallId = '';
       settings.wallpaper = '';
-      if (next) activateWallpaper(next.id);
-      else apply();
+      if (next) nextId = next.id;
+      else {
+        removeVideoLayer();
+        apply();
+      }
     }
-    return dropWallData(id).then(function () {
-      return persist();
-    });
+    return dropWallData(id)
+      .then(function () {
+        return nextId ? activateWallpaper(nextId) : null;
+      })
+      .then(function () {
+        return persist();
+      });
   }
 
   function removeWallpapers(ids) {
+    var list = ids || [];
     var set = {};
-    (ids || []).forEach(function (id) {
+    list.forEach(function (id) {
       set[id] = true;
     });
     settings.wallpapers = (settings.wallpapers || []).filter(function (w) {
       return !set[w.id];
     });
+    var nextId = '';
     if (settings.activeWallId && set[settings.activeWallId]) {
       var next = settings.wallpapers[0];
       settings.activeWallId = '';
       settings.wallpaper = '';
-      if (next) activateWallpaper(next.id);
-      else apply();
+      if (next) nextId = next.id;
+      else {
+        removeVideoLayer();
+        apply();
+      }
     }
-    return Promise.all((ids || []).map(dropWallData)).then(function () {
-      return persist();
-    });
+    return Promise.all(list.map(dropWallData))
+      .then(function () {
+        return nextId ? activateWallpaper(nextId) : null;
+      })
+      .then(function () {
+        return persist();
+      });
   }
 
   function moveWallpaper(id, delta) {
@@ -3077,6 +3096,10 @@
       });
     }
     if (src.slots && typeof src.slots === 'object') {
+      if (src.slots.voiceMuteSvg === false) {
+        if (typeof src.slots.voiceMicMute2 !== 'boolean') out.slots.voiceMicMute2 = false;
+        if (typeof src.slots.voiceSpkMute2 !== 'boolean') out.slots.voiceSpkMute2 = false;
+      }
       SLOTS.forEach(function (slot) {
         if (typeof src.slots[slot.id] === 'boolean') out.slots[slot.id] = src.slots[slot.id];
       });
@@ -4013,8 +4036,26 @@
           this.pick({ wallpaperPos: v }, '背景位置：' + { center: '居中', top: '靠上', bottom: '靠下', left: '靠左', right: '靠右' }[v]);
         },
         toggleDyn: function () {
-          this.pick({ dynWallpaper: !settings.dynWallpaper },
-            settings.dynWallpaper ? '已切回静态壁纸' : '已开启动态壁纸（视频）');
+          var self = this;
+          var next = !settings.dynWallpaper;
+          this.pick({ dynWallpaper: next },
+            next ? '已开启动态壁纸（视频）' : '已切回静态壁纸');
+          if (next && !settings.weRoot) {
+            detectWeRoot().then(function (root) {
+              if (!root || settings.weRoot) return null;
+              settings.weRoot = root;
+              if (typeof window !== 'undefined' && window.BHChat && window.BHChat.emit) {
+                try {
+                  window.BHChat.emit('md3-we-root', root);
+                } catch (err) {
+                  /* 忽略 */
+                }
+              }
+              return persist().then(function () {
+                self.sync();
+              });
+            });
+          }
         },
         togglePauseOnBlur: function () {
           this.pick({ pauseOnBlur: !settings.pauseOnBlur },
@@ -4044,17 +4085,34 @@
           this.pick(item.patch, '已应用预设：' + item.label);
         },
         onDisableRivals: function () {
+          var self = this;
           var list = detectActiveRivals();
-          if (!list.length || !window.BHChat || typeof window.BHChat.setPluginEnabled !== 'function') return;
-          list.forEach(function (r) {
-            try {
-              window.BHChat.setPluginEnabled(r.id, false);
-            } catch (err) {
-              /* 忽略 */
-            }
+          if (!list.length || !window.BHChat || typeof window.BHChat.setPluginEnabled !== 'function') {
+            return Promise.resolve([]);
+          }
+          var failed = 0;
+          var tasks = list.map(function (r) {
+            return Promise.resolve()
+              .then(function () {
+                return window.BHChat.setPluginEnabled(r.id, false);
+              })
+              .catch(function (err) {
+                failed++;
+                console.warn('[BetterHeyboxChat] md3-skin 停用冲突插件失败:', r.id, err);
+                return null;
+              });
           });
-          this.sync();
-          this.flash('已停用冲突插件');
+          return Promise.all(tasks).then(function (results) {
+            self.sync();
+            if (failed === list.length) {
+              self.flash('停用冲突插件失败，请在插件列表手动关闭');
+            } else if (failed > 0) {
+              self.flash('部分冲突插件已设为停用，重启客户端后生效');
+            } else {
+              self.flash('已设为停用，重启客户端后生效');
+            }
+            return results;
+          });
         },
         toggleWallBatch: function () {
           this.wallBatch = !this.wallBatch;
@@ -4198,7 +4256,16 @@
             this.flash('请选择 .ttf / .otf / .woff / .woff2 字体文件');
             return;
           }
-          var cleanUrl = sanitizeFontUrl(file.path ? absToFileUrl(file.path) : '');
+          var filePath = '';
+          if (window.BHChat && window.BHChat.plugins && typeof window.BHChat.plugins.getPathForFile === 'function') {
+            try {
+              filePath = window.BHChat.plugins.getPathForFile(file) || '';
+            } catch (err) {
+              filePath = '';
+            }
+          }
+          if (!filePath && file.path) filePath = file.path;
+          var cleanUrl = sanitizeFontUrl(filePath ? absToFileUrl(filePath) : '');
           if (!cleanUrl) {
             this.flash('未读到本地文件路径，请直接填写系统已安装字体名');
             return;
@@ -5306,23 +5373,6 @@
       return maybeRotate(false).then(function (rotated) {
         return rotated ? true : restoreActiveWall();
       });
-    }).then(function () {
-      // 没填过 WE 目录就自动探测一次（换机器、换盘都能自己找）
-      if (settings.weRoot) return null;
-      return detectWeRoot().then(function (root) {
-        if (!root) return null;
-        settings.weRoot = root;
-        if (typeof window !== 'undefined' && window.BHChat && window.BHChat.emit) {
-          try {
-            window.BHChat.emit('md3-we-root', root);
-          } catch (err) {
-            /* 忽略 */
-          }
-        }
-        return persist().then(function () {
-          if (panelRefresh) panelRefresh();
-        });
-      });
     });
     // 每日轮换：每 10 分钟看一眼日期，跨天就换
     try {
@@ -5465,7 +5515,7 @@
       extractWallpaperSeed: extractSeedFromImage,
       compressWallpaper: compressWallpaper,
     };
-    console.log('[BetterHeyboxChat] md3-skin v1.31.2 已启动，主题色: ' + (current.seed || '未定'));
+    console.log('[BetterHeyboxChat] md3-skin v1.31.3 已启动，主题色: ' + (current.seed || '未定'));
   }
 
   if (window.BHChat) {

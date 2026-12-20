@@ -788,57 +788,61 @@ body.bhchat-md3-hidden .cpt-home-header {
 }
 
 
-/* 屏幕共享区域：悬停不要出现投影（容器 / 预览卡 / 停止共享按钮 / 语音面板） */
-html body [class*="screen-share"]:hover,
-html body [class*="screen-share"]:hover *,
-html body [class*="screen-share"]:hover::before,
-html body [class*="screen-share"]:hover::after,
-html body [class*="non-screen-sharing"]:hover,
-html body .voice-panel-container:hover,
-html body .voice-panel-container [class*="share"]:hover,
-html body .voice-panel-container [class*="share"]:hover * {
+/* 屏幕共享区域：悬停不要出现投影（收窄到具体容器类名，避免通配 * 影响子元素与其他插件 UI） */
+html body .cpt-screen-share-occupy,
+html body .cpt-screen-share-occupy:hover,
+html body .cpt-screen-share-wrapper,
+html body .cpt-screen-share-wrapper:hover,
+html body .cpt-screen-share-wrapper .screen-block,
+html body .cpt-screen-share-wrapper .screen-block:hover,
+html body .cpt-screen-share-preview-card,
+html body .cpt-screen-share-preview-card:hover,
+html body .cpt-screen-share-preview-card-container,
+html body .cpt-screen-share-preview-card-container:hover,
+html body .screen-share-operate,
+html body .screen-share-operate:hover,
+html body .screen-share-operate .black-wrapper,
+html body .screen-share-operate .black-wrapper:hover,
+html body .non-screen-sharing,
+html body .non-screen-sharing:hover {
   box-shadow: none !important;
   -webkit-box-shadow: none !important;
 }
 
-html body [class*="screen-share"]:hover,
-html body [class*="screen-share"]:hover * {
+html body .cpt-screen-share-occupy:hover,
+html body .cpt-screen-share-wrapper:hover,
+html body .cpt-screen-share-wrapper .screen-block:hover,
+html body .cpt-screen-share-preview-card:hover,
+html body .cpt-screen-share-preview-card-container:hover {
   filter: none !important;
   -webkit-filter: none !important;
 }
 
-/* 语音面板 / 屏幕共享弹层 / tooltip：悬停时不出现投影（客户端默认 rgba(0,0,0,.35) 0 3px 15px） */
+/* 语音面板 / tooltip：收窄到具体容器类名，避免误伤内部按钮/头像及其他插件 UI */
 html body .cpt-voice-panel,
 html body .cpt-voice-panel:hover,
+html body .cpt-voice-panel.in-home-page,
+html body .cpt-voice-panel.in-home-page:hover,
 html body .voice-panel-container,
 html body .voice-panel-container:hover,
+html body .mini-voice-panel-container,
+html body .mini-voice-panel-container:hover,
+html body .cpt-voice-panel .track-wrapper,
+html body .cpt-voice-panel .icon-container,
 html body .tooltip,
-html body [class*="room-shortcut-tooltip"],
-html body .cpt-voice-panel *:hover {
+html body .room-shortcut-tooltip {
   box-shadow: none !important;
   -webkit-box-shadow: none !important;
 }
 
-/* 语音面板 / 屏幕共享相关一律不要投影（含 portal 到 body 的弹层、内部按钮的 hover 效果） */
-html body .cpt-voice-panel,
-html body .cpt-voice-panel *,
-html body .cpt-voice-panel.in-home-page,
-html body .cpt-voice-panel.in-home-page *,
-html body [class*="voice-panel"],
-html body [class*="voice-panel"] *,
-html body [class*="screen-share"],
-html body [class*="screen-share"] *,
-html body .cpt-screen-share-occupy,
-html body .cpt-screen-share-occupy * {
-  box-shadow: none !important;
-  -webkit-box-shadow: none !important;
-}
-
-/* 弹层保护：语音面板 / 左栏内部不要再建立「包含块」，
+/* 弹层保护：语音面板 / 左栏容器不要建立「包含块」，
    否则 position:fixed 的弹层（例如语音包面板）会相对这些祖先定位，跑到左栏上面去 */
-html body .cpt-voice-panel *,
-html body .voice-panel-container *,
-html body .left-sidebar-layout * {
+html body .cpt-voice-panel,
+html body .cpt-voice-panel.in-home-page,
+html body .voice-panel-container,
+html body .mini-voice-panel-container,
+html body .left-sidebar-layout,
+html body .left-sidebar-layout > .sidebar {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
