@@ -1,0 +1,35 @@
+name: 功能建议 / 新插件许愿
+description: 给已有插件提改进建议，或提出想做的新插件点子
+title: "[Feat] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 需求类型
+      options:
+        - 已有插件功能改进
+        - 新插件许愿
+    validations:
+      required: true
+
+  - type: input
+    id: plugin
+    attributes:
+      label: 涉及插件（可选）
+      description: 若是改进已有插件，请填插件 ID 或名称；新插件许愿留空即可
+      placeholder: 如 perf-tune
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 使用场景与期望效果
+      description: 说清楚你在什么场景下需要这个功能，希望最终达到什么效果
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明或参考实现（可选）
+      description: 可以附截图、竞品参考或已知的客户端接口线索

@@ -1,0 +1,78 @@
+name: 插件问题反馈
+description: 反馈某个插件的 Bug、样式异常或新版客户端兼容问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        如果你遇到的是框架安装失败、注入失效或客户端无法启动，请前往 [BetterHeyboxChat 主仓库](https://github.com/BetterSomething/BetterHeyboxChat/issues) 反馈。
+
+  - type: input
+    id: plugin
+    attributes:
+      label: 涉及插件
+      description: 填写插件 ID 或名称（如 `md3-skin`、`perf-tune`）
+      placeholder: md3-skin
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: 插件版本
+      description: 可在客户端「设置 → BetterHeyboxChat → 已安装插件」查看
+      placeholder: 1.31.2
+    validations:
+      required: true
+
+  - type: input
+    id: client_version
+    attributes:
+      label: 黑盒语音客户端版本
+      placeholder: 1.64.0
+    validations:
+      required: true
+
+  - type: input
+    id: bhc_version
+    attributes:
+      label: BetterHeyboxChat 版本
+      description: 可看客户端右下角角标，或在控制台运行 `BHChat.version`
+      placeholder: 0.1.0 或 dev commit
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题现象与复现步骤
+      description: 简述发生了什么、怎么一步步复现、以及你预期的正常行为
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 实际表现：……
+        4. 预期表现：……
+    validations:
+      required: true
+
+  - type: input
+    id: other_plugins
+    attributes:
+      label: 同时启用的其他插件（可选）
+      description: 样式/功能冲突排查很有用，若仅启用了该插件可写「无」
+      placeholder: 如 custom-room-bg, perf-tune
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 控制台报错或截图（可选）
+      description: 客户端内按 `F12` 或 `Ctrl+Shift+I` 打开 DevTools，把 Console 里的红色报错贴在这里；截图可直接拖进输入框
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提报前确认
+      options:
+        - label: 我已确认该插件已更新到最新版本，且关闭该插件后问题消失
+          required: true

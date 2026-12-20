@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 框架本身的问题 / 安装失败 / 客户端启动异常
+    url: https://github.com/BetterSomething/BetterHeyboxChat/issues
+    about: 安装器、补丁注入、插件市场本身或框架运行时的问题，请前往主仓库反馈
+  - name: 投稿新插件 / 更新已有插件
+    url: https://github.com/BetterSomething/BetterHeyboxChat-plugins#投稿
+    about: 插件投稿请直接提交 Pull Request，无需先开 Issue
